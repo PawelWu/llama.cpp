@@ -36,10 +36,45 @@ std::vector<common_arg> common_pp_dev_get_args() {
     return args;
 }
 
-void common_pp_dev_apply_model_params(const common_params & params, llama_model_params & mparams) {
+void common_pp_dev_apply_model_params(common_params & params, llama_model_params & mparams) {
     if (params.pp_dev == nullptr) {
         return;
     }
+
+    // fork(pp-dev) begin
+    // the pp device copies the weights of every prefill batch into its own compute buffer, so the
+    // model device does not need to hold them in its VRAM. keep them in host memory unless the user
+    // picked -ot overrides themselves
+    if (!params.pp_dev_resident) {
+        bool has_override = false;
+        for (const auto & override : params.tensor_buft_overrides) {
+            if (override.pattern != nullptr) {
+                has_override = true;
+                break;
+            }
+        }
+
+        if (!has_override) {
+            static const char * pattern = ".*";
+            llama_model_tensor_buft_override cpu_override = { pattern, ggml_backend_cpu_buffer_type() };
+
+            if (params.tensor_buft_overrides.empty()) {
+                params.tensor_buft_overrides.push_back(cpu_override);
+                params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+            } else {
+                // the vector is already padded with empty patterns, use the first free slot
+                for (auto & override : params.tensor_buft_overrides) {
+                    if (override.pattern == nullptr) {
+                        override = cpu_override;
+                        break;
+                    }
+                }
+            }
+
+            COM_INF("%s", "pp_device: no -ot/--override-tensor overrides, using .*=CPU by default\n");
+        }
+    }
+    // fork(pp-dev) end
 
     COM_INF("pp_device = %s (%s)\n", ggml_backend_dev_name(params.pp_dev), ggml_backend_dev_description(params.pp_dev));
 

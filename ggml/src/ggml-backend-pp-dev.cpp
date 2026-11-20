@@ -51,6 +51,17 @@ bool ggml_backend_pp_dev_force_rms_norm(ggml_backend_t backend, const struct ggm
 // of the pp backend once per graph split and reused by ggml-alloc, which is cheaper than keeping
 // the whole prefill on the device that owns the weights
 bool ggml_backend_pp_dev_force_weighted_op(ggml_backend_t backend, const struct ggml_tensor * tensor) {
+    // fork(pp-dev) begin
+    // expert weights are the bulk of a MoE model, so copying them into the pp backend once per
+    // prefill batch costs more than the compute it buys: MUL_MAT_ID stays on the expert device.
+    // GGML_PP_MID=1 puts the old rule back and runs it on the pp backend like other weight ops
+    static const bool force_mul_mat_id = std::getenv("GGML_PP_MID") != NULL;
+
+    if (tensor->op == GGML_OP_MUL_MAT_ID && !force_mul_mat_id) {
+        return false;
+    }
+    // fork(pp-dev) end
+
     if (ggml_backend_pp_dev_op_batch_size(tensor) < pp_dev_min_batch) {
         return false;
     }
