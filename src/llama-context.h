@@ -392,6 +392,9 @@ private:
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
 
+    // set when a graph realloc happened, cleared after the next graph_compute
+    bool graph_realloc_pending = false;
+
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 

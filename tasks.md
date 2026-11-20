@@ -51,6 +51,9 @@ Open (in order):
 3. ub >= 3840 segfault in the QWEN35 graph_reserve / DeepSeek V4 HC probe path. Needs a stack trace
    (WinDbg/cdb or debug build). NOTE: did NOT reproduce at ub 4096/5120 with mxFP4 at -c 32768, so the
    trigger is the context size or the model, not the ubatch alone.
+4. pp-dev + --device-draft on the SAME device: the draft decode graph reallocs 2x per step, each realloc
+   full-syncs every backend (32-46 ms stalls out of 120-133 ms/token). See "pp-dev Vulkan0 + draft Vulkan0"
+   below. Two levers: stop the same-size reallocs, and stop the pp prefill split explosion (1510 splits).
 
 ## STATUS UPDATE (2026-10-02, session 2)
 
@@ -732,3 +735,113 @@ by default (llama-context.cpp:242) and has no CLI flag, so the DeepSeek V4 HC pr
 model. Practical ceiling today: ub=3072 at 131.5 t/s, +9% over ub=2048 and the best prefill number
 measured on this setup.
 
+## pp-dev Vulkan0 + draft on Vulkan0: no PP benefit, and a per-step realloc stall (llama.log)
+
+Session log `d:/shared/llama.log` (7358 lines, 3 server instances). The two instances that matter,
+51667 and 58241, are IDENTICAL apart from the port: same model (Qwen3.8-Flash-Next Coder-MTP Q4_K_M),
+`-dev Vulkan1`, `--pp-dev Vulkan0`, `--device-draft Vulkan0`, `--spec-type draft-mtp` n_max=3, b=2048,
+ub=1024, `-c 100000`, q4_1 KV, `-fa on`, `-ot .*=CPU`. Spread between them is session position, not
+config: 51667 PP 42.9-49.0 t/s at n_tokens 63351, 58241 PP 84.3-94.6 t/s at shorter contexts. So the
+PP difference is the long-context KV read, not pp-dev.
+
+Graph shapes, from `sched_reserve` (identical in both instances):
+
+| graph | pp bs=1024 | tg bs=1 |
+|---|---|---|
+| target (7458 nodes) | splits = 1510 | splits = 2 |
+| target (7460 nodes) | splits = 1498 | splits = 2 |
+| draft (207 nodes)   | splits = 40    | splits = 1 |
+| draft (213 nodes)   | splits = 40    | splits = 1 |
+
+Finding 1 - the prefill split explosion is the reason PP gains nothing. With pp-dev on, the prefill
+graph takes 1510 splits (decode takes 2). ~1500 split boundaries means ~1500 copies per ubatch against
+the 3.1 GB/s copy path already measured in the 2026-10-02 B3 note. Vulkan0 is also the smallest device
+here (5078 MiB free) and its compute buffer grows 582 -> 687 -> 2397 MiB across the session, so pp-dev
+prefill and the MTP draft context are competing for the same 6 GB.
+
+Finding 2 - the draft decode graph reallocs on every step. 2218 of the realloc lines in 51667 read
+`nodes = 248 (changed = 0), splits = 1` (the MTP draft at bs=4, all on Vulkan0) against 1105 draft
+calls, i.e. 2 reallocs per decode step. The target decode graph (7458 nodes, 2 splits) never reallocs.
+`ggml_backend_sched_alloc_splits` responds to every realloc by synchronizing all backends
+(ggml/backend.cpp:1820), which is what the `synchronize: step after realloc: 32-46 ms` lines measure.
+Against 120-133 ms/token decode, that is 25-35 percent of the step burned in stalls, and it is why
+`--device-draft Vulkan0` costs TG.
+
+Finding 3 - the reserve expectation is wrong, which is what makes the reallocs "same size". Teardown
+prints:
+
+```
+~llama_context: Vulkan1 compute buffer size of 643.2554 MiB, does not match expectation of 579.2554 MiB
+~llama_context: Vulkan0 compute buffer size of 1476.2344 MiB, does not match expectation of 687.2344 MiB
+```
+
+So the reservation the draft ctx asked for was smaller than what the graph actually needs, every step,
+with an unchanged backend assignment. That is the `unexpected = !backend_ids_changed && !graph_size_changed`
+case that ggml-backend.cpp:1811 treats as a bug signal (`GGML_ABORT` under `GGML_SCHED_DEBUG_REALLOC>0`).
+
+Log line meanings, for reference:
+- `sched_graph_realloc: nodes = N (changed = B), splits = S, n_same = A, n_diff = C` is emitted by the
+  llama_context realloc callback (src/llama-context.cpp:2817). The callback returns early when the
+  backend assignment changed, so only the two counters that matter are kept: `n_same` = reallocs where
+  the graph byte size is unchanged (reservation too small), `n_diff` = reallocs where the size changed
+  (normal growth). `changed = 0` on every line in this log means all of them are the anomalous kind.
+  `n_same`/`n_diff` are per-context running totals; `print_timing` reports the per-task delta
+  (src/llama-context.cpp:3794).
+- `ggml_backend_sched_alloc_splits: realloc cost = M ms` (ggml-backend.cpp:1834) is the wall time of
+  the re-reservation itself, so 0-3 ms is the reserve being cheap; the cost that matters is the
+  synchronize that follows it.
+- `synchronize: step after realloc: M ms (n_queued_tokens = T)` (src/llama-context.cpp:969) is the
+  whole step cost, logged only for the first step that follows a realloc (or for steps over
+  `LLAMA_LOG_SLOW_MS`, default 500 ms). It is the direct measure of the realloc stall.
+
+Answered by the `Coder-MTP_Q4_K_M` sweep (`prompts_perf/mtp_pp_dev_sweep.bat`, report `_mtp_pp_dev_report.js`, full write-up in realloc.md section 10):
+
+1. The missing bytes are `n_max + 1` x, not KV growth. The draft tg reserve runs
+   `graph_reserve(n_seqs, n_seqs, n_seqs, ...)` so it sizes for one token per sequence, while a draft
+   decode batch carries `n_max + 1` tokens per sequence. Same tensors, same node counts, want/cached
+   = 4x at `n_max=3` and 2x at `n_max=1`. The draft pp graph (bs=1024, 38-40 splits) and the draft
+   decode graph (248 nodes, 1 split) keep overwriting each other's cached layout, so both directions
+   realloc.
+2. The draft device is irrelevant. `--device-draft Vulkan1` has the same 428 reallocs as `Vulkan0`
+   (404). The trigger is `--pp-dev` itself: `common_speculative_init_result` copies `params.pp_dev`
+   into the draft context's `cparams.pp_backend`, so pp-dev also moves the draft onto the pp device
+   (draft reserve goes from `nodes = 207, splits = 1` to `splits = 38-40` and 687 MiB on Vulkan0).
+   With `--pp-dev` unset and `--device-draft Vulkan0` the draft graph reallocs 0 times.
+3. Fewer splits is better, and pp-dev Vulkan0 is a pp loss for this model: 84 t/s (1510 splits on the
+   6 GB dGPU) against 111 t/s with pp on Vulkan1 (2 splits). `GGML_ALLOC_HIGH_WATER` / grow knobs do
+   not help (404 vs 422 reallocs with and without knobs), since the miss is a shortfall, not a shrink.
+
+Practical guidance for the daily preset (`IQ1_M`, pp-dev on the 6 GB dGPU): drop `--pp-dev` when the
+weights are already offloaded to CPU (`-ot ".*=CPU"`), and if speculation is on, keep the draft off the
+pp device until the draft reserve is fixed - the stalls are the pp-dev coupling, not the draft device.
+
+Two candidate code fixes, both in realloc.md section 10, neither applied: clear `cparams.pp_backend`
+for the draft context in `common_speculative_init_result`, and size the draft tg reserve at
+`n_tokens = n_seqs * (n_max + 1)`. The second one is a real change to the reservation contract in
+`llama_context::graph_reserve`, so it needs a maintainer decision before coding.
+
+
+### Fix 1 applied: draft contexts stop inheriting --pp-dev
+
+Two experiments closed the realloc thread (write-up in realloc.md section 11):
+
+1. Per-slot allocator slack (`GGML_ALLOC_GROW_PCT`, with `GGML_ALLOC_GROW_SLOT_MB` /
+   `GGML_ALLOC_GROW_MAX_MB` caps) was tried in two variants and did not work: realloc count went
+   20 -> 20 in the 20k run and 6 -> 5 in the 4.8k run, while reserve cost went 21 ms -> 1532 ms.
+   The missing slots report `pad = 0`, so the high-water array (`node_allocs` is indexed by node
+   position) never lines up with them - the worst-case reserve graph and the real ubatch graphs
+   share a total size but not an `n_nodes` / `n_leafs` split. Reverted, `ggml-alloc.c` is back to
+   `GGML_ALLOC_HIGH_WATER` + `GGML_ALLOC_GROW_MB` only.
+2. Fix 1 was applied: `cparams.pp_backend = nullptr` in `common_speculative_init_result`
+   (`common/speculative.cpp`), so the draft context no longer gets a pp offload device and a
+   pp-sized reserve plan. Measured on `prompt_5000_java.txt` with MTP `n_max=3`
+   (`prompts_perf/draft_fix.bat`): realloc markers 413 -> 7, zero draft-ctx reallocs, zero
+   `step after realloc` decode stalls (was 211 steps). Left in the pp-dev config: 5 pp reallocs
+   (11516 nodes / 1510 splits, 1-3 ms) and 4 decode reallocs (7642 nodes / 2 splits, 1-2 ms),
+   i.e. under 1 percent of the pp phase.
+
+tg throughput did not move measurably (176-205 ms/tok spread across runs of the same config), so the
+fix is about removing stalls, not about making speculation faster - speculation is still a net loss
+for this model on this rig. Fix 2 (draft tg reserve at `n_seqs * (n_max + 1)`) is left parked: with
+Fix 1 in place the draft has no pp reserve to disagree with, and changing the `graph_reserve`
+contract needs a maintainer decision.

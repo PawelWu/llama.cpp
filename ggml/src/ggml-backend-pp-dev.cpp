@@ -23,8 +23,12 @@ int ggml_backend_pp_dev_op_batch_size(const struct ggml_tensor * tensor) {
 // where the batch is too small for a weight copy to pay for itself
 static const int pp_dev_min_batch = 32;
 
+// GGML_PP_NO_FA=1 leaves flash attention with the KV cache owner, to A/B the K/V cache copy
+// that forcing pays per ubatch (the cache lives on the layer device, not on pp)
 bool ggml_backend_pp_dev_force_flash_attn(ggml_backend_t backend, const struct ggml_tensor * tensor) {
-    if (tensor->op != GGML_OP_FLASH_ATTN_EXT || ggml_backend_pp_dev_op_batch_size(tensor) < pp_dev_min_batch) {
+    static const bool force_fa = std::getenv("GGML_PP_NO_FA") == NULL;
+
+    if (!force_fa || tensor->op != GGML_OP_FLASH_ATTN_EXT || ggml_backend_pp_dev_op_batch_size(tensor) < pp_dev_min_batch) {
         return false;
     }
     return ggml_backend_supports_op(backend, tensor);

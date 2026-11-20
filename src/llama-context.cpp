@@ -958,6 +958,21 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // the step cost is known only here, log the steps around a realloc and the unusually slow ones
+    // LLAMA_LOG_SLOW_MS = 0 disables the slow-step line
+    // t_compute_start_us is only set for real steps, ignore the synchronize() calls that have nothing queued
+    const int64_t step_ms = n_queued_tokens > 0 ? (ggml_time_us() - t_compute_start_us) / 1000 : -1;
+    static int64_t slow_ms = []() {
+        const char * e = getenv("LLAMA_LOG_SLOW_MS");
+        return e ? std::stoll(e) : 500;
+    }();
+    if (graph_realloc_pending && step_ms >= 0) {
+        graph_realloc_pending = false;
+        LLAMA_LOG_INFO("%s: step after realloc: %lld ms (n_queued_tokens = %d)\n", __func__, (long long) step_ms, n_queued_tokens);
+    } else if (step_ms > slow_ms) {
+        LLAMA_LOG_INFO("%s: slow step: %lld ms (n_queued_tokens = %d)\n", __func__, (long long) step_ms, n_queued_tokens);
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -2813,6 +2828,8 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
         lctx->n_reallocs_same++;
     }
 
+    lctx->graph_realloc_pending = true;
+
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d (changed = %d), splits = %d, n_same = %d, n_diff = %d\n",
             __func__, ggml_graph_n_nodes(gf), graph_size_changed, ggml_backend_sched_get_n_splits(sched),
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
@@ -2843,6 +2860,8 @@ ggml_status llama_context::graph_compute(
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
+
+    // graph_compute_async only submits the work, the real cost of a step is only known at synchronize()
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 

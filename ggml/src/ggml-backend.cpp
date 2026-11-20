@@ -1818,6 +1818,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+        const int64_t t_realloc_us = ggml_time_us();
         for (int i = 0; i < sched->n_backends; i++) {
             ggml_backend_synchronize(sched->backends[i]);
         }
@@ -1830,6 +1831,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
+        GGML_LOG_INFO("%s: realloc cost = %.0f ms (nodes = %d, splits = %d)\n",
+                __func__, (ggml_time_us() - t_realloc_us) / 1000.0, sched->graph.n_nodes, sched->n_splits);
     }
 
     return true;

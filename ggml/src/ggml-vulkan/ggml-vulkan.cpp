@@ -4923,11 +4923,18 @@ vk_device ggml_vk_get_device(size_t idx) {
             !device->uma &&
             !allow_graphics_queue;
 
+
+        GGML_LOG_DEBUG("ggml_vulkan single queue: %d\n", device->single_queue);
+
         if (!device->single_queue) {
             const uint32_t transfer_queue_index = compute_queue_family_index == transfer_queue_family_index ? 1 : 0;
             device->transfer_queue = ggml_vk_create_queue(device, transfer_queue_family_index, transfer_queue_index, { vk::PipelineStageFlagBits::eTransfer }, true);
 
             device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);
+
+            GGML_LOG_DEBUG("ggml_vulkan prefers_transfer_queue: %d, async_use_transfer_queue: %d\n",
+                           prefers_transfer_queue, device->async_use_transfer_queue);
+
         } else {
             device->transfer_queue = ggml_vk_create_aliased_queue(device, device->compute_queue);
 

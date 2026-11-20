@@ -1,3 +1,17 @@
+# Guidelines for this fork specifically
+
+## Build
+Use build_inc.bat to build.
+
+## Testing 
+All models are located at d:/shared/ai-models. Preferably use llama-cli -st (single turn) with one of the existing prompts in dir prompts_perf.
+If you want to test a bug or a new feature, consider using small model gemma-4-E4B-it-qat-UD-Q2_K_XL.gguf, but first figure out which devices have memory available by reading d:/shared/llama.log.
+Current llama.cpp instance is serving you - if you need to test larger model create bat file and kill all llama-server.exe and llama-cli.exe processes in first command for the system to survive. Run bat file in foreground, dont use timeout. It will not do OOM if you load large model and is won't fit. Killing llama.cpp will just reset is after a while in router mode - it will not use memory and will await instrauctions before loading any model.
+For examples on proper bat files use one of the latest in dir prompts_perf.
+
+Upstream branch original instructions below:
+---
+
 # Instructions for llama.cpp
 
 > [!IMPORTANT]

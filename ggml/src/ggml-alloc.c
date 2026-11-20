@@ -421,7 +421,9 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
-static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
+// min_chunk_sizes is optional (may be NULL): each chunk is allocated at least this large,
+// which lets the caller keep slack space around the current layout
+static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, const size_t * min_chunk_sizes, enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
         return NULL;
@@ -429,6 +431,9 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
 
     for (int n = 0; n < talloc->n_chunks; n++) {
         size_t chunk_size = talloc->chunks[n]->max_size;
+        if (min_chunk_sizes && min_chunk_sizes[n] > chunk_size) {
+            chunk_size = min_chunk_sizes[n];
+        }
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
@@ -497,6 +502,8 @@ struct ggml_gallocr {
 
     size_t * pad_nodes; // [n_nodes] high-water sizes from the previous reservation
     size_t * pad_leafs; // [n_leafs]
+
+    bool hw_reported; // the high-water mode has been reported once
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -858,6 +865,8 @@ static bool ggml_gallocr_reserve_n_impl(
     // the previous layout without reallocating. padding only grows slots, so
     // simultaneously live tensors still never overlap
     if (getenv("GGML_ALLOC_HIGH_WATER") != NULL) {
+        size_t n_padded = 0;
+        size_t bytes_padded = 0;
         if (graph->n_nodes > 0) {
             galloc->pad_nodes = (size_t *) malloc(sizeof(size_t) * graph->n_nodes);
             GGML_ASSERT(galloc->pad_nodes != NULL);
@@ -871,6 +880,10 @@ static bool ggml_gallocr_reserve_n_impl(
                     }
                 }
                 galloc->pad_nodes[i] = pad;
+                if (pad > 0) {
+                    n_padded++;
+                    bytes_padded += pad;
+                }
             }
         }
         if (graph->n_leafs > 0) {
@@ -879,7 +892,21 @@ static bool ggml_gallocr_reserve_n_impl(
             memset(galloc->pad_leafs, 0, sizeof(size_t) * graph->n_leafs);
             for (int i = 0; i < galloc->n_leafs && i < graph->n_leafs; i++) {
                 galloc->pad_leafs[i] = galloc->leaf_allocs[i].leaf.size_max;
+                if (galloc->pad_leafs[i] > 0) {
+                    n_padded++;
+                    bytes_padded += galloc->pad_leafs[i];
+                }
             }
+        }
+        // one INFO line per allocator to show the mode is live, then per-reservation
+        // counts at DEBUG level (visible from -lv 4 on, same as the realloc lines)
+        if (!galloc->hw_reported) {
+            galloc->hw_reported = true;
+            GGML_LOG_INFO("high_water: enabled, %zu slots carried over from the previous reservation (%zu bytes)\n",
+                n_padded, bytes_padded);
+        } else if (n_padded > 0) {
+            GGML_LOG_DEBUG("high_water: %zu slots carried over from the previous reservation (%zu bytes)\n",
+                n_padded, bytes_padded);
         }
     }
 
@@ -967,6 +994,31 @@ static bool ggml_gallocr_reserve_n_impl(
             }
         }
         if (realloc) {
+            // growing a compute buffer means freeing and re-allocating a whole device buffer, which
+            // is expensive, so when the buffer only has to grow, leave slack at the end of each chunk
+            size_t min_chunk_sizes[GGML_VBUFFER_MAX_CHUNKS];
+            size_t slack = 0;
+            const char * slack_env = getenv("GGML_ALLOC_GROW_MB");
+            if (slack_env != NULL) {
+                slack = (size_t) atoll(slack_env)*1024*1024;
+            }
+            if (galloc->buffers[i] != NULL && slack > 0) {
+                size_t cur_total = 0;
+                size_t padded_total = 0;
+                for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                    const size_t cur = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+                    min_chunk_sizes[c] = cur + slack;
+                    cur_total += cur;
+                    padded_total += min_chunk_sizes[c];
+                }
+                GGML_LOG_INFO("%s: grow slack: %s buffer %.02f MiB -> %.02f MiB (want %.02f MiB)\n",
+                        __func__, ggml_backend_buft_name(galloc->bufts[i]),
+                        cur_total / 1024.0 / 1024.0, padded_total / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);
+            } else {
+                for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                    min_chunk_sizes[c] = 0;
+                }
+            }
 #ifndef NDEBUG
             {
                 size_t cur_size = galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i]) : 0;
@@ -980,7 +1032,14 @@ static bool ggml_gallocr_reserve_n_impl(
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], min_chunk_sizes, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                if (galloc->buffers[i] == NULL && min_chunk_sizes[0] > 0) {
+                    // out of memory: retry without the slack
+                    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
+                        min_chunk_sizes[c] = 0;
+                    }
+                    galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], min_chunk_sizes, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                }
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1146,7 +1205,11 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    bool realloced = false;
+    int64_t t_realloc_us = 0;
     if (ggml_gallocr_needs_realloc(galloc, graph)) {
+        realloced = true;
+        t_realloc_us = ggml_time_us();
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
@@ -1188,6 +1251,17 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
             ggml_gallocr_init_tensor(galloc, src, &node_alloc->src[j]);
         }
         ggml_gallocr_init_tensor(galloc, node, &node_alloc->dst);
+    }
+
+    if (realloced) {
+        size_t bufs = 0;
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            if (galloc->buffers[i] != NULL) {
+                bufs += ggml_vbuffer_size(galloc->buffers[i]);
+            }
+        }
+        GGML_LOG_INFO("%s: realloc cost = %.0f ms, nodes = %d, buffers = %.0f MiB\n",
+                __func__, (ggml_time_us() - t_realloc_us) / 1000.0, graph->n_nodes, bufs / 1024.0 / 1024.0);
     }
 
     return true;

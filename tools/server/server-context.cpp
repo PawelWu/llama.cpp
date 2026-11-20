@@ -3804,9 +3804,19 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            const int64_t t_draft = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            size_t n_draft = 0;
+            for (auto * slot : drafting) {
+                n_draft += slot->spec_draft.size();
+            }
+            const double dt_draft = (ggml_time_us() - t_draft) / 1000.0;
+            // only log real drafts and slow calls, this runs once per decode step
+            if (n_draft > 0 || dt_draft > 10.0) {
+                SRV_TRC("draft: %zu tokens, %0.2f ms\n", n_draft, dt_draft);
+            }
         }
 
         // make checkpoints if needed
