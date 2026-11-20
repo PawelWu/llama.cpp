@@ -1,5 +1,6 @@
 #include "ggml-vulkan-common.h"
 
+// fork(pp-dev) begin: per-device host buffer type (host-visible vk_buffer on the device itself)
 static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
 static size_t ggml_backend_vk_host_buffer_type_get_alignment(ggml_backend_buffer_type_t buft);
 static size_t ggml_backend_vk_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft);
@@ -19,6 +20,7 @@ static ggml_backend_buffer_type_i ggml_backend_vk_host_buffer_type_interface = {
     /* .get_alloc_size_n = */ NULL,
     /* .is_host          = */ NULL,
 };
+// fork(pp-dev) end
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -5437,8 +5439,9 @@ vk_device ggml_vk_get_device(size_t idx) {
             !device->uma &&
             !allow_graphics_queue;
 
-
+        // fork(instrument) begin
         GGML_LOG_DEBUG("ggml_vulkan single queue: %d\n", device->single_queue);
+        // fork(instrument) end
 
         if (!device->single_queue) {
             const uint32_t transfer_queue_index = compute_queue_family_index == transfer_queue_family_index ? 1 : 0;
@@ -5446,8 +5449,10 @@ vk_device ggml_vk_get_device(size_t idx) {
 
             device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);
 
+            // fork(instrument) begin
             GGML_LOG_DEBUG("ggml_vulkan prefers_transfer_queue: %d, async_use_transfer_queue: %d\n",
                            prefers_transfer_queue, device->async_use_transfer_queue);
+            // fork(instrument) end
 
         } else {
             device->transfer_queue = ggml_vk_create_aliased_queue(device, device->compute_queue);
@@ -5463,11 +5468,13 @@ vk_device ggml_vk_get_device(size_t idx) {
             /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
         };
 
+        // fork(pp-dev) begin
         device->host_buffer_type = {
             /* .iface    = */ ggml_backend_vk_host_buffer_type_interface,
             /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
             /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name + std::string("_Host"), device },
         };
+        // fork(pp-dev) end
 
         device->idx = idx;
 
@@ -14140,7 +14147,7 @@ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
     return &dev->buffer_type;
 }
 
-// per-device host buffer type
+// fork(pp-dev) begin: per-device host buffer type
 //
 // Allocates a host-visible vk_buffer on the device it belongs to, so the device claims it in
 // supports_buft and reads it in place. This is what makes zero-copy decode work on integrated
@@ -14184,6 +14191,7 @@ static void ggml_backend_vk_host_buffer_type_free_buffer(ggml_backend_buffer_t b
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
     delete ctx;
 }
+// fork(pp-dev) end
 
 static const char * ggml_backend_vk_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
     return GGML_VK_NAME "_Host";
@@ -14196,10 +14204,7 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
     ggml_vk_host_free(buffer->context);
 }
 
-// global pinned-memory type bound to Vulkan device 0, kept for the discrete-GPU path (tiny BAR
-// windows make in-place device reads of host buffers useless there) and for pinned staging allocations
-// integrated GPUs get a per-device host-visible type via ggml_backend_vk_device_get_host_buffer_type
-
+// fork(pp-dev) begin: rename the global pinned host buffer type, its old name belongs to the per-device type now
 static ggml_backend_buffer_t ggml_backend_vk_pinned_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_pinned_buffer_type_alloc_buffer(" << size << ")");
 
@@ -14231,10 +14236,12 @@ static size_t ggml_backend_vk_pinned_buffer_type_get_max_size(ggml_backend_buffe
 
     UNUSED(buft);
 }
+// fork(pp-dev) end
 
 ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(void) {
     static struct ggml_backend_buffer_type ggml_backend_vk_buffer_type_host = {
         /* .iface    = */ {
+            // fork(pp-dev): pinned iface renames
             /* .get_name         = */ ggml_backend_vk_host_buffer_type_name,
             /* .alloc_buffer     = */ ggml_backend_vk_pinned_buffer_type_alloc_buffer,
             /* .alloc_buffer_n   = */ nullptr,
@@ -16450,6 +16457,7 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_buffer_type(ggml_ba
 }
 
 static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(ggml_backend_dev_t dev) {
+    // fork(pp-dev) begin
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
 
     vk_device device = ggml_vk_get_device(ctx->device);
@@ -16457,9 +16465,11 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(gg
     // integrated GPUs get a real host-visible vk_buffer on themselves, so weights in it are
     // device-owned and read in place (UMA: same physical RAM). discrete GPUs keep the global
     // pinned-memory type: a host buffer there cannot be read in place (BAR window too small)
+    // fork(pp-dev) begin
     if (device->uma) {
         return &device->host_buffer_type;
     }
+    // fork(pp-dev) end
 
     return ggml_backend_vk_host_buffer_type();
 }

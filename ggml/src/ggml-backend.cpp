@@ -10,7 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
-#include "ggml-backend-pp-dev.h"
+#include "ggml-backend-pp-dev.h" // fork(pp-dev)
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -1238,7 +1238,7 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
-    int offload_backend_id; // backend chosen through ggml_backend_sched_set_offload_backend, -1 = disabled
+    int offload_backend_id; // fork(pp-dev): backend chosen through ggml_backend_sched_set_offload_backend, -1 = disabled
 
     int debug;
 
@@ -1377,6 +1377,7 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     // skip FLASH_ATTN_EXT since the sinks tensor is too small to choose a based based on it
     allow = allow && tensor->op != GGML_OP_FLASH_ATTN_EXT;
 
+    // fork(pp-dev) begin: forced pp-device placement for prefill ops
     // attention and rms norm have no weight sources, so they follow their data inputs by default.
     // for prefill-sized batches the pp backend runs them instead - the rules live in ggml-backend-pp-dev.cpp
     if (sched->op_offload && sched->offload_backend_id >= 0
@@ -1389,6 +1390,7 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         SET_CAUSE(tensor, "1.off_norm");
         return sched->offload_backend_id;
     }
+    // fork(pp-dev) end
 
     if (allow) {
         for (int i = 0; i < GGML_MAX_SRC; i++) {
@@ -1398,12 +1400,14 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             }
             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
+                // fork(pp-dev) begin
                 // the pp backend runs weight ops of large batches, with the weights copied to it
                 if (sched->op_offload && sched->offload_backend_id >= 0 && sched->offload_backend_id != src_backend_id
                     && ggml_backend_pp_dev_force_weighted_op(sched->backends[sched->offload_backend_id], tensor)) {
                     SET_CAUSE(tensor, "1.off_forced");
                     return sched->offload_backend_id;
                 }
+                // fork(pp-dev) end
                 // check if a backend with higher prio wants to offload the op
                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
                     for (int b = 0; b < src_backend_id; b++) {
@@ -2093,6 +2097,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
 
+        // fork(instrument) begin: realloc timing log
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
         const int64_t t_realloc_us = ggml_time_us();
@@ -2110,6 +2115,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
         GGML_LOG_INFO("%s: realloc cost = %.0f ms (nodes = %d, splits = %d)\n",
                 __func__, (ggml_time_us() - t_realloc_us) / 1000.0, sched->graph.n_nodes, sched->n_splits);
+        // fork(instrument) end
     }
 
     return true;
@@ -2390,16 +2396,18 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
-    sched->offload_backend_id = -1;
+    sched->offload_backend_id = -1; // fork(pp-dev)
 
     ggml_backend_sched_reset(sched);
 
     return sched;
 }
 
+// fork(pp-dev) begin
 void ggml_backend_sched_set_offload_backend(ggml_backend_sched_t sched, ggml_backend_t backend) {
     sched->offload_backend_id = backend ? ggml_backend_sched_backend_id(sched, backend) : -1;
 }
+// fork(pp-dev) end
 
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {

@@ -10,7 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
-#include "llama-pp-dev.h"
+#include "llama-pp-dev.h" // fork(pp-dev)
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -379,7 +379,7 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
-    cparams.pp_backend     = params.pp_backend;
+    cparams.pp_backend     = params.pp_backend; // fork(pp-dev)
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -494,6 +494,7 @@ llama_context::llama_context(
             }
         }
 
+        // fork(pp-dev) begin
         // the prefill device is a scheduler target, not a model device: it holds no weights or KV,
         // so it joins the backend list only (an explicitly listed prefill device is already among
         // model.devices and is skipped here)
@@ -508,6 +509,7 @@ llama_context::llama_context(
                 backends.emplace_back(backend);
             }
         }
+        // fork(pp-dev) end
 
         // add ACCEL backends (such as BLAS)
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -584,9 +586,10 @@ llama_context::llama_context(
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
-                // the device may report a non-CPU-addressable host buffer (e.g. a host-visible
+                // fork(pp-dev) begin: the device may report a non-CPU-addressable host buffer (e.g. a host-visible
                 // vk_buffer), which the CPU backend cannot use as its scheduler buffer type
                 if (host_buft && ggml_backend_buft_is_host(host_buft)) {
+                    // fork(pp-dev) end
                     buft = host_buft;
                 }
             }
@@ -606,7 +609,7 @@ llama_context::llama_context(
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
-            // weight copies would be kept alive in every copy slot, which needs a buffer as large as the model
+            // fork(pp-dev): weight copies would be kept alive in every copy slot, which needs a buffer as large as the model
             !cparams.pp_backend &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
@@ -693,9 +696,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
+        // fork(pp-dev) begin
         // the probe checks where the fused op ends up, so it must run with the same offload state
         // as the batches that use it - the probe is decode-sized, so the pp backend stays off
         llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens_probe);
+        // fork(pp-dev) end
 
         auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
         if (!gf) {
@@ -853,7 +858,7 @@ void llama_context::sched_reserve() {
         /*.parallel   =*/ cparams.pipeline_parallel,
         /*.op_offload =*/ cparams.op_offload,
     });
-    llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens);
+    llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens); // fork(pp-dev)
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -884,10 +889,12 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    // fork(pp-dev) begin
     // resolve_fused_ops runs decode-sized probes and leaves the pp backend off, so set it again
     if (llama_pp_dev::rearm_after_reserve()) {
         llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens);
     }
+    // fork(pp-dev) end
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
@@ -902,7 +909,7 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens);
+                llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens); // fork(pp-dev)
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -924,9 +931,11 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
+        // fork(pp-dev) begin
         // the tg graph is reserved the way a decode ubatch is computed, so that the assignment and
         // the buffer sizes match what the decode ubatches actually allocate
         llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_seqs);
+        // fork(pp-dev) end
 
         auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
         if (!gf) {
@@ -941,7 +950,7 @@ void llama_context::sched_reserve() {
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
     {
-        llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens);
+        llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, n_tokens); // fork(pp-dev)
 
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
@@ -1006,6 +1015,7 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    // fork(instrument) begin: slow-step / post-realloc step log
     // the step cost is known only here, log the steps around a realloc and the unusually slow ones
     // LLAMA_LOG_SLOW_MS = 0 disables the slow-step line
     // t_compute_start_us is only set for real steps, ignore the synchronize() calls that have nothing queued
@@ -1020,6 +1030,7 @@ void llama_context::synchronize() {
     } else if (step_ms > slow_ms) {
         LLAMA_LOG_INFO("%s: slow step: %lld ms (n_queued_tokens = %d)\n", __func__, (long long) step_ms, n_queued_tokens);
     }
+    // fork(instrument) end
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1905,9 +1916,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
         res->reset();
 
+        // fork(pp-dev) begin
         // the pp backend is enabled per ubatch: only prefill-sized batches make up for the weight
         // copies that the forced offload needs
         llama_pp_dev::set_offload_backend(sched.get(), backend_ptrs, cparams.pp_backend, ubatch.n_tokens);
+        // fork(pp-dev) end
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
@@ -2766,7 +2779,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         // try to use the host buffer of the device where the output tensor is allocated for faster transfer to system memory
         auto * output_dev = model.dev_output();
         auto * output_dev_host_buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
-        // logits and sampling views use get_base() directly, so the buffer must be CPU-addressable
+        // fork(pp-dev): logits and sampling views use get_base() directly, so the buffer must be CPU-addressable
         if (output_dev_host_buft && ggml_backend_buft_is_host(output_dev_host_buft)) {
             buft = output_dev_host_buft;
         }
@@ -3188,7 +3201,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
         lctx->n_reallocs_same++;
     }
 
-    lctx->graph_realloc_pending = true;
+    lctx->graph_realloc_pending = true; // fork(instrument)
 
     LLAMA_LOG_INFO("%s: graph reallocation: nodes = %d (changed = %d), splits = %d, n_same = %d, n_diff = %d\n",
             __func__, ggml_graph_n_nodes(gf), graph_size_changed, ggml_backend_sched_get_n_splits(sched),
@@ -3220,8 +3233,6 @@ ggml_status llama_context::graph_compute(
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
-
-    // graph_compute_async only submits the work, the real cost of a step is only known at synchronize()
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
@@ -4526,7 +4537,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
-        /*.pp_backend                  =*/ nullptr,
+        /*.pp_backend                  =*/ nullptr, // fork(pp-dev)
     };
 
     return result;

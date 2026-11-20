@@ -1,3 +1,4 @@
+<!-- fork(pp-dev) begin: fork README, maintained here -->
 # This Fork (pp-host-buft)
 
 llama.cpp fork that splits prompt processing and decode across two GPUs: `--pp-dev <device>`
@@ -41,6 +42,7 @@ It can't be used as --pp-dev, or at least on my machine the performance drops 11
 ### Additional info
 Based on my other forked branch `any-draft-device-fix`, which fixes `--spec-draft-device` when selecting a device
 not present in `--device` (it produced "cannot run the operation (NONE)" error).
+<!-- fork(pp-dev) end -->
 
 # llama.cpp
 
@@ -105,7 +107,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
             <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
         </td>
     </tr>
-</table>
+</table> <!-- fork(align) -->
 
 ## Documentation
 

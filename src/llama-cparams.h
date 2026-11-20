@@ -75,5 +75,5 @@ struct llama_cparams {
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
 
-    ggml_backend_dev_t pp_backend; // device that should run weight ops of large batches, nullptr = disabled
+    ggml_backend_dev_t pp_backend; // fork(pp-dev): device that should run weight ops of large batches, nullptr = disabled
 };

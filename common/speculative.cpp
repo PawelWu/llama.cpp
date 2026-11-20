@@ -8,7 +8,7 @@
 #include "ngram-cache.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
-#include "pp-dev.h"
+#include "pp-dev.h" // fork(pp-dev)
 #include "sampling.h"
 
 #include <algorithm>
@@ -3112,10 +3112,12 @@ common_speculative_init_result::common_speculative_init_result(
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
+    // fork(pp-dev) begin
     // the draft context only ever runs small batches, so the pp offload device does not
     // apply to it. inheriting it makes the startup reservation plan the draft graph with
     // pp-sized batches, which the real draft ubatches then do not fit
     cparams.pp_backend = nullptr;
+    // fork(pp-dev) end
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;

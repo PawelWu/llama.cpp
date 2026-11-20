@@ -798,6 +798,7 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
     } else {
         VK_LOG_DEBUG("ggml_vk_buffer_copy(MULTI_DEVICE, " << size << ")");
 
+        // fork(pp-dev) begin: read mapped source directly when it is uncached host memory
         // only cached host memory may be read by the CPU - see ggml_vk_pp_dev_host_stage
         if (ggml_vk_pp_dev_host_stage(src)) {
             // Copy to dst buffer straight from the mapped source
@@ -812,6 +813,7 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
             // Copy to dst buffer
             ggml_vk_buffer_write(dst, dst_offset, src->device->sync_staging->ptr, size);
         }
+        // fork(pp-dev) end
     }
 }
 

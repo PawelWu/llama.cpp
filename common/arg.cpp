@@ -11,7 +11,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
-#include "pp-dev.h"
+#include "pp-dev.h" // fork(pp-dev)
 #include "preset.h"
 
 #include <algorithm>
@@ -1137,6 +1137,7 @@ static void common_params_print_completion(common_params_context & ctx_arg) {
     }
 }
 
+// fork(pp-dev): not static anymore - pp-dev.cpp reuses it
 std::vector<ggml_backend_dev_t> parse_device_list(const std::string & value) {
     std::vector<ggml_backend_dev_t> devices;
     auto dev_names = string_split<std::string>(value, ',');
@@ -2726,9 +2727,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             exit(0);
         }
     ));
+    // fork(pp-dev) begin
     for (auto & opt : common_pp_dev_get_args()) {
         add_opt(std::move(opt));
     }
+    // fork(pp-dev) end
     add_opt(common_arg(
         {"-ot", "--override-tensor"}, "<tensor name pattern>=<buffer type>,...",
         "override tensor buffer type", [](common_params & params, const std::string & value) {

@@ -358,9 +358,11 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // fork(pp-dev) begin
         // keep the weights of the layers assigned to this device in its own buffer type (NULL = disabled)
         // the layers are the ones that the layer split assigns to the device (see tensor_split)
         ggml_backend_dev_t pp_dev_resident;
+        // fork(pp-dev) end
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -441,10 +443,12 @@ extern "C" {
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
 
+        // fork(pp-dev) begin
         // device that should run weight ops of large batches (prefill) instead of the device that
         // holds the weights - the weights are copied to this device per batch, decode is not affected
         // nullptr = disabled
         ggml_backend_dev_t pp_backend;
+        // fork(pp-dev) end
     };
 
     struct llama_model_tensor_override {

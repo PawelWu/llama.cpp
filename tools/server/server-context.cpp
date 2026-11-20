@@ -3879,6 +3879,7 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            // fork(instrument) begin: draft timing log
             const int64_t t_draft = ggml_time_us();
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
@@ -3892,6 +3893,7 @@ private:
             if (n_draft > 0 || dt_draft > 10.0) {
                 SRV_TRC("draft: %zu tokens, %0.2f ms\n", n_draft, dt_draft);
             }
+            // fork(instrument) end
         }
 
         // make checkpoints if needed

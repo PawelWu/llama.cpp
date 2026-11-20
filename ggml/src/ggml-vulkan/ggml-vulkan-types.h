@@ -1025,7 +1025,7 @@ struct vk_device_struct {
     vk_buffer sync_staging;
 
     ggml_backend_buffer_type buffer_type;
-    ggml_backend_buffer_type host_buffer_type;
+    ggml_backend_buffer_type host_buffer_type; // fork(pp-dev): per-device host-visible buffer type
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};

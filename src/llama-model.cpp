@@ -6,7 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
-#include "llama-pp-dev.h"
+#include "llama-pp-dev.h" // fork(pp-dev)
 #include "llama-model-loader.h"
 
 #include "llama-kv-cache.h"
@@ -1397,9 +1397,11 @@ struct llama_model::impl {
 
     bool has_tensor_overrides;
 
+    // fork(pp-dev) begin
     // overrides that keep the weights of the layers owned by params.pp_dev_resident in its own buft
     std::vector<std::string> resident_override_strings;
     std::vector<llama_model_tensor_buft_override> resident_overrides;
+    // fork(pp-dev) end
 
     std::vector<float> tensor_split_owned;
 };
@@ -1832,6 +1834,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
+    // fork(pp-dev) begin
     // keep the weights of the pp-device layers in that device's own buffer type - see
     // llama_pp_dev::build_resident_overrides for what it does and why
     if (llama_pp_dev::build_resident_overrides(params.pp_dev_resident, n_layer_all,
@@ -1840,6 +1843,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ml.tensor_buft_overrides    = pimpl->resident_overrides.data();
         pimpl->has_tensor_overrides = true;
     }
+    // fork(pp-dev) end
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
@@ -3610,7 +3614,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
-        /*.pp_dev_resident             =*/ nullptr,
+        /*.pp_dev_resident             =*/ nullptr, // fork(pp-dev)
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

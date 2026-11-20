@@ -72,7 +72,7 @@ if (Vulkan_FOUND)
                              ggml-vulkan-common.h
                              ggml-vulkan-buffers.cpp
                              ggml-vulkan-comm.cpp
-                             ggml-vulkan-pp-dev.cpp
+                             ggml-vulkan-pp-dev.cpp # fork(pp-dev)
                              ggml-vulkan-debug.cpp
                             )
 

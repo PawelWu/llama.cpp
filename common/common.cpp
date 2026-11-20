@@ -1,7 +1,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
-#include "pp-dev.h"
+#include "pp-dev.h" // fork(pp-dev)
 
 #include "build-info.h"
 #include "common.h"
@@ -1692,15 +1692,16 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
+    // fork(pp-dev) begin
     // the prefill device is a scheduler backend only (added in llama-context.cpp), it is not
     // appended to params.devices: a device that holds no weights must not claim layers or KV.
     // an explicitly listed prefill device stays a full model device and keeps its -ts share
     common_pp_dev_apply_model_params(params, mparams);
+    // fork(pp-dev) end
 
     if (!params.devices.empty()) {
         mparams.devices = params.devices.data();
     }
-
 
     mparams.n_gpu_layers    = params.n_gpu_layers;
     mparams.main_gpu        = params.main_gpu;
@@ -1777,7 +1778,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
-    cparams.pp_backend        = params.pp_dev;
+    cparams.pp_backend        = params.pp_dev; // fork(pp-dev)
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
