@@ -127,6 +127,44 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+// fork(trellis) begin
+#if defined(DATA_A_TQ2_T)
+// State of trellis step t (0..31): qs[(t+31)%32] << 8 | qs[t] (tail-biting).
+uint tq2_t_state(uint ib, uint a_offset, uint t) {
+    return (uint(data_a[a_offset + ib].qs[(t + 31u) & 31u]) << 8u) | uint(data_a[a_offset + ib].qs[t]);
+}
+// iqs must be even: weights iqs, iqs+1 are one codebook pair.
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return tq2_t_pair(2u*tq2_t_state(ib, a_offset, iqs >> 2u) + ((iqs >> 1u) & 1u));
+}
+// iqs must be a multiple of 4: one whole trellis step.
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    return tq2_t_step(tq2_t_state(ib, a_offset, iqs >> 2u));
+}
+#endif
+
+#if defined(DATA_A_TQP)
+// State of trellis step t (0..63): the circular 16-bit window at stream bit (63 - t)*K
+// (see tqp.glsl; mirrors tqp_state in ggml-common.h).
+uint tqp_state(uint ib, uint a_offset, uint t) {
+    const uint off = tqp_off(t);
+    const uint i0 = off >> 3u;
+    const uint i1 = tqp_byte_wrap(i0 + 1u);
+    const uint i2 = tqp_byte_wrap(i0 + 2u);
+    return tqp_state_bytes(uint(data_a[a_offset + ib].qs[i0]), uint(data_a[a_offset + ib].qs[i1]), uint(data_a[a_offset + ib].qs[i2]), off);
+}
+// iqs must be even: weights iqs, iqs+1 are one step.
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return tqp_pair(tqp_state(ib, a_offset, iqs >> 1u));
+}
+// iqs must be even: two steps.
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint t = iqs >> 1u;
+    return vec4(tqp_pair(tqp_state(ib, a_offset, t)), tqp_pair(tqp_state(ib, a_offset, t + 1u)));
+}
+#endif
+// fork(trellis) end
+
 #if defined(DATA_A_Q1_0)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint bits = uint(data_a[a_offset + ib].qs[iqs / 8u]) >> (iqs % 8u);
@@ -511,6 +549,142 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_ROCMFP4)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint vui = uint(data_a[a_offset + ib].qs[iqs]);
+    const float d0 = ue4m3_to_fp32(data_a[a_offset + ib].e[0]);
+    const float d1 = ue4m3_to_fp32(data_a[a_offset + ib].e[1]);
+    return vec2(float(kvalues_rocmfp4[vui & 0xF]) * d0,
+                float(kvalues_rocmfp4[vui >> 4]) * d1);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint vui0 = uint(data_a[a_offset + ib].qs[iqs]);
+    const uint vui1 = uint(data_a[a_offset + ib].qs[iqs + 1]);
+    const float d0 = ue4m3_to_fp32(data_a[a_offset + ib].e[0]);
+    const float d1 = ue4m3_to_fp32(data_a[a_offset + ib].e[1]);
+    return vec4(float(kvalues_rocmfp4[vui0 & 0xF]) * d0,
+                float(kvalues_rocmfp4[vui0 >> 4]) * d1,
+                float(kvalues_rocmfp4[vui1 & 0xF]) * d0,
+                float(kvalues_rocmfp4[vui1 >> 4]) * d1);
+}
+#endif
+
+#if defined(DATA_A_ROCMFP4_FAST)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const uint vui = uint(data_a[a_offset + ib].qs[iqs]);
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].e);
+    return vec2(float(kvalues_rocmfp4[vui & 0xF]) * d,
+                float(kvalues_rocmfp4[vui >> 4]) * d);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const uint vui0 = uint(data_a[a_offset + ib].qs[iqs]);
+    const uint vui1 = uint(data_a[a_offset + ib].qs[iqs + 1]);
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].e);
+    return vec4(float(kvalues_rocmfp4[vui0 & 0xF]) * d,
+                float(kvalues_rocmfp4[vui0 >> 4]) * d,
+                float(kvalues_rocmfp4[vui1 & 0xF]) * d,
+                float(kvalues_rocmfp4[vui1 >> 4]) * d);
+}
+#endif
+
+#if defined(DATA_A_ROCMFPX_FP3)
+uint rocmfpx_fp3_get_bits(uint ib, uint bit_pos, uint a_offset) {
+    uint code = 0u;
+    [[unroll]] for (uint bit = 0u; bit < 3u; ++bit) {
+        const uint src_bit = bit_pos + bit;
+        code |= ((uint(data_a[a_offset + ib].qs[src_bit >> 3u]) >> (src_bit & 7u)) & 1u) << bit;
+    }
+    return code;
+}
+
+int rocmfpx_fp3_decode_code(uint code) {
+    return int(kvalues_rocmfpx_fp3_const[code & 7u]);
+}
+
+float rocmfpx_fp3_dequant(uint ib, uint idx, uint a_offset) {
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].e[idx >= 16u ? 1u : 0u]);
+    return float(rocmfpx_fp3_decode_code(rocmfpx_fp3_get_bits(ib, idx * 3u, a_offset))) * d;
+}
+
+int32_t rocmfpx_fp3_pack4_window(uint ib, uint idx, uint a_offset) {
+    const uint bit_pos = idx * 3u;
+    const uint byte_pos = bit_pos >> 3u;
+    const uint sh = bit_pos & 7u;
+    uint bits = uint(data_a[a_offset + ib].qs[byte_pos]) |
+                (uint(data_a[a_offset + ib].qs[byte_pos + 1u]) << 8);
+    if (sh > 4u) {
+        bits |= uint(data_a[a_offset + ib].qs[byte_pos + 2u]) << 16;
+    }
+    bits = (bits >> sh) & 0xFFFu;
+    return pack32(i8vec4(kvalues_rocmfpx_fp3_const[ bits        & 7u],
+                         kvalues_rocmfpx_fp3_const[(bits >> 3) & 7u],
+                         kvalues_rocmfpx_fp3_const[(bits >> 6) & 7u],
+                         kvalues_rocmfpx_fp3_const[(bits >> 9) & 7u]));
+}
+
+vec4 rocmfpx_fp3_dequant4(uint ib, uint idx, uint a_offset) {
+    const vec4 q = vec4(unpack8(rocmfpx_fp3_pack4_window(ib, idx, a_offset)));
+    return q * vec4(ue4m3_to_fp32(data_a[a_offset + ib].e[(idx + 0u) >= 16u ? 1u : 0u]),
+                    ue4m3_to_fp32(data_a[a_offset + ib].e[(idx + 1u) >= 16u ? 1u : 0u]),
+                    ue4m3_to_fp32(data_a[a_offset + ib].e[(idx + 2u) >= 16u ? 1u : 0u]),
+                    ue4m3_to_fp32(data_a[a_offset + ib].e[(idx + 3u) >= 16u ? 1u : 0u]));
+}
+
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return vec2(rocmfpx_fp3_dequant(ib, iqs + 0u, a_offset),
+                rocmfpx_fp3_dequant(ib, iqs + 1u, a_offset));
+}
+
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    return rocmfpx_fp3_dequant4(ib, iqs, a_offset);
+}
+#endif
+
+#if defined(DATA_A_ROCMFPX_FP6)
+uint rocmfpx_fp6_get_bits(uint ib, uint idx, uint a_offset) {
+    const uint bit_pos  = idx * 6u;
+    const uint byte_pos = bit_pos >> 3u;
+    const uint sh       = bit_pos & 7u;
+    uint bits = uint(data_a[a_offset + ib].qs[byte_pos]);
+    if (sh > 2u) {
+        bits |= uint(data_a[a_offset + ib].qs[byte_pos + 1u]) << 8;
+    }
+    return (bits >> sh) & 0x3Fu;
+}
+
+float rocmfpx_fp6_dequant(uint ib, uint idx, uint a_offset) {
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].e[idx >= 16u ? 1u : 0u]);
+    return float(rocmfpx_fp6_decode_code(rocmfpx_fp6_get_bits(ib, idx, a_offset))) * d;
+}
+
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return vec2(rocmfpx_fp6_dequant(ib, iqs + 0u, a_offset),
+                rocmfpx_fp6_dequant(ib, iqs + 1u, a_offset));
+}
+
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    return vec4(rocmfpx_fp6_dequant(ib, iqs + 0u, a_offset),
+                rocmfpx_fp6_dequant(ib, iqs + 1u, a_offset),
+                rocmfpx_fp6_dequant(ib, iqs + 2u, a_offset),
+                rocmfpx_fp6_dequant(ib, iqs + 3u, a_offset));
+}
+#endif
+
+#if defined(DATA_A_ROCMFPX_FP8)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].e);
+    return vec2(float(int(data_a[a_offset + ib].qs[iqs + 0u])) * d,
+                float(int(data_a[a_offset + ib].qs[iqs + 1u])) * d);
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    const float d = ue4m3_to_fp32(data_a[a_offset + ib].e);
+    return vec4(float(int(data_a[a_offset + ib].qs[iqs + 0u])) * d,
+                float(int(data_a[a_offset + ib].qs[iqs + 1u])) * d,
+                float(int(data_a[a_offset + ib].qs[iqs + 2u])) * d,
+                float(int(data_a[a_offset + ib].qs[iqs + 3u])) * d);
+}
+#endif
+
 #if defined(DATA_A_NVFP4)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     const uint sub = iqs >> 4;
@@ -565,6 +739,14 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
+// fork(trellis) begin
+#if defined(DATA_A_TQ2_T) || defined(DATA_A_TQP)
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+// fork(trellis) end
+
 #if defined(DATA_A_Q1_0)
 vec2 get_dm(uint ib, uint a_offset) {
     const float d = float(data_a[a_offset + ib].d);
@@ -575,6 +757,13 @@ vec2 get_dm(uint ib, uint a_offset) {
 #if defined(DATA_A_MXFP4)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(e8m0_to_fp32(data_a[a_offset + ib].e), 0);
+}
+#endif
+
+#if defined(DATA_A_ROCMFP4) || defined(DATA_A_ROCMFP4_FAST) || defined(DATA_A_ROCMFPX_FAMILY)
+// the ROCm FP formats fold their UE4M3 scales into dequantize() directly
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1, 0);
 }
 #endif
 

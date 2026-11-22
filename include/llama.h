@@ -160,6 +160,32 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
 
+
+        // ROCmFPx experimental AMD-native recipes (high ID range, see ggml_ftype)
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4          = 100, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN     = 101, // ROCmFP4 with Q5_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_COHERENT = 102, // ROCmFP4 with Q6_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST     = 103, // ROCmFP4 single-scale speed layout
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT = 104, // ROCmFP4 fast with Q6_K token embeddings
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX    = 105, // ROCmFP4 Strix Halo quality/speed recipe
+        LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN = 106, // ROCmFP4 Strix Halo size-biased K/V recipe
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX          = 110, // ROCmFPx experimental 6-bit reference layout
+        LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX          = 111, // ROCmFPx experimental 8-bit reference layout
+        LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX          = 112, // ROCmFPx experimental 3-bit reference layout
+        LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX_AGENT    = 113, // ROCmFPx 3-bit agent/tool-call coherent routing
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT    = 114, // ROCmFPx 6-bit agent/tool-call coherent routing
+        LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX_AGENT    = 115, // ROCmFPx 8-bit agent/tool-call coherent routing
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_LEAN     = 116, // ROCmFPx 6-bit size/speed-biased routing
+        LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN = 117, // ROCmFPx 6-bit agent routing without Q8-heavy boosts
+        LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX          = 119, // ROCmFPx 2-bit S40 codebook + dual UE4M3 scales
+
+        // fork(trellis) begin
+        LLAMA_FTYPE_MOSTLY_TQ2_T        = 144, // except 1d tensors (trellis-coded, group 128, 2.125 bpw)
+        LLAMA_FTYPE_MOSTLY_TQP5         = 147, // except 1d tensors (pair trellis K=5, group 128, 2.625 bpw)
+        LLAMA_FTYPE_MOSTLY_TQP6         = 148, // except 1d tensors (pair trellis K=6, group 128, 3.125 bpw)
+        LLAMA_FTYPE_MOSTLY_TQP7         = 149, // except 1d tensors (pair trellis K=7, group 128, 3.625 bpw)
+        // fork(trellis) end
+
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
 

@@ -42,6 +42,31 @@ It can't be used as --pp-dev, or at least on my machine the performance drops 11
 ### Additional info
 Based on my other forked branch `any-draft-device-fix`, which fixes `--spec-draft-device` when selecting a device
 not present in `--device` (it produced "cannot run the operation (NONE)" error).
+
+### Trellis quantization types (ported from `agentionai/hybrid`)
+Four weight types that decode through a trellis codebook instead of plain bit unpacking:
+
+| Type | bpw | Group | Shape | Where |
+| --- | --- | --- | --- | --- |
+| `TQ2_T`  (`tq2_t`,  144) | 2.125 | 128 | 128 weights from one 15-bit trellis state | CPU + Vulkan |
+| `TQP5`   (`tqp5`,   147) | 2.75  | 128 | 64 packed chunks, K=5 bits each         | CPU + Vulkan |
+| `TQP6`   (`tqp6`,   148) | 3.25  | 128 | 64 packed chunks, K=6 bits each         | CPU + Vulkan |
+| `TQP7`   (`tqp7`,   149) | 3.75  | 128 | 64 packed chunks, K=7 bits each         | CPU + Vulkan |
+
+Notes:
+- These are **not** the upstream ternaris types (`tq2_0`, `tq3_0`, ...). A model named
+  `...-TQ2_0.gguf` is upstream `q2_0`-family; the fork types only come out of *this* build.
+- Files must carry `agention.trellis.state_bits = 15` or the loader refuses them. `llama-quantize`
+  writes that key now; older trellis files (16-bit states) predate the format and will not load.
+- Selectable in `llama-quantize`: whole-file (`llama-quantize in.gguf out.gguf TQ2_T`) or per-tensor
+  (`--tensor-type blk.0.attn_q.weight=tqp6`). Requantizing an already-quantized file needs
+  `--allow-requantize` and the output is bigger than a native trellis file - these are scratch tests.
+- CPU decode is the generic C vec_dot (all arches fall back to it). The x86 SIMD kernels from the
+  source branch were not ported: `TQ2_T` on CPU runs ~2 PP t/s on a requan, Vulkan runs ~1100.
+- CUDA has no trellis buffers, so trellis tensors land on CPU there. Vulkan is the fast path.
+- Vulkan shader side: one generic TQP body parameterized by `TQP_K` (K=5/6/7) drives `tqp.glsl`,
+  `dequant_tqp.glsl` and the `mul_mat_vec`/`mul_mm` dispatch, so 5/6/7 share code. `TQ2_T` keeps its
+  own LUT (`tq2_t_lut.glsl`). Details in [docs/trellis-port.md](docs/trellis-port.md).
 <!-- fork(pp-dev) end -->
 
 # llama.cpp

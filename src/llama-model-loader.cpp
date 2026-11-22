@@ -41,7 +41,27 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_TQ2_T:     name = LLAMA_FTYPE_PREFIX "TQ2_T - 2.125 bpw trellis (group 128)"; break; // fork(trellis)
+        case LLAMA_FTYPE_MOSTLY_TQP5:      name = LLAMA_FTYPE_PREFIX "TQP5 - 2.625 bpw pair trellis (group 128)"; break; // fork(trellis)
+        case LLAMA_FTYPE_MOSTLY_TQP6:      name = LLAMA_FTYPE_PREFIX "TQP6 - 3.125 bpw pair trellis (group 128)"; break; // fork(trellis)
+        case LLAMA_FTYPE_MOSTLY_TQP7:      name = LLAMA_FTYPE_PREFIX "TQP7 - 3.625 bpw pair trellis (group 128)"; break; // fork(trellis)
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4:          name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_LEAN:     name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_LEAN"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_COHERENT: name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_COHERENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST:     name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_FAST"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST_COHERENT: name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_FAST_COHERENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX:    name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_STRIX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_STRIX_LEAN: name = LLAMA_FTYPE_PREFIX "Q4_0_ROCMFP4_STRIX_LEAN"; break;
+        case LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX:            name = LLAMA_FTYPE_PREFIX "Q3_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX:            name = LLAMA_FTYPE_PREFIX "Q2_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX:            name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX:            name = LLAMA_FTYPE_PREFIX "Q8_0_ROCMFPX"; break;
+        case LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX_AGENT:      name = LLAMA_FTYPE_PREFIX "Q3_0_ROCMFPX_AGENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT:      name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX_AGENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX_AGENT:      name = LLAMA_FTYPE_PREFIX "Q8_0_ROCMFPX_AGENT"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_LEAN:       name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX_LEAN"; break;
+        case LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX_AGENT_LEAN: name = LLAMA_FTYPE_PREFIX "Q6_0_ROCMFPX_AGENT_LEAN"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_1:      name = LLAMA_FTYPE_PREFIX "Q5_1"; break;
@@ -838,11 +858,32 @@ llama_model_loader::llama_model_loader(
             }
         }
 
+        // fork(trellis) begin
+        // Trellis types decode with TQ_STATE_BITS-bit states; a file encoded with any other
+        // width would load and silently produce garbage, so require the declared width.
+        if (n_type[GGML_TYPE_TQ2_T] + n_type[GGML_TYPE_TQP5] + n_type[GGML_TYPE_TQP6] + n_type[GGML_TYPE_TQP7] > 0) {
+            const int64_t kid = gguf_find_key(metadata, "agention.trellis.state_bits");
+            const uint32_t bits = kid >= 0 ? gguf_get_val_u32(metadata, kid) : 16u;
+            if (bits != 15u) {
+                throw std::runtime_error(format(
+                    "trellis tensors were encoded with %u-bit states (%s); this build decodes 15-bit states. "
+                    "Re-encode the file with a current gguf-hadamard.",
+                    bits, kid >= 0 ? "agention.trellis.state_bits" : "no agention.trellis.state_bits key: pre-2026-09-26 format"));
+            }
+        }
+        // fork(trellis) end
+
         switch (type_max) {
             case GGML_TYPE_F32:     ftype = LLAMA_FTYPE_ALL_F32;        break;
             case GGML_TYPE_F16:     ftype = LLAMA_FTYPE_MOSTLY_F16;     break;
             case GGML_TYPE_BF16:    ftype = LLAMA_FTYPE_MOSTLY_BF16;    break;
             case GGML_TYPE_Q4_0:    ftype = LLAMA_FTYPE_MOSTLY_Q4_0;    break;
+            case GGML_TYPE_Q4_0_ROCMFP4:      ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4;      break;
+            case GGML_TYPE_Q4_0_ROCMFP4_FAST: ftype = LLAMA_FTYPE_MOSTLY_Q4_0_ROCMFP4_FAST; break;
+            case GGML_TYPE_Q3_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q3_0_ROCMFPX;      break;
+            case GGML_TYPE_Q2_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q2_0_ROCMFPX;      break;
+            case GGML_TYPE_Q6_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q6_0_ROCMFPX;      break;
+            case GGML_TYPE_Q8_0_ROCMFPX:      ftype = LLAMA_FTYPE_MOSTLY_Q8_0_ROCMFPX;      break;
             case GGML_TYPE_Q4_1:    ftype = LLAMA_FTYPE_MOSTLY_Q4_1;    break;
             case GGML_TYPE_Q5_0:    ftype = LLAMA_FTYPE_MOSTLY_Q5_0;    break;
             case GGML_TYPE_Q5_1:    ftype = LLAMA_FTYPE_MOSTLY_Q5_1;    break;
@@ -867,6 +908,10 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_TQ2_T:   ftype = LLAMA_FTYPE_MOSTLY_TQ2_T;   break; // fork(trellis)
+            case GGML_TYPE_TQP5:    ftype = LLAMA_FTYPE_MOSTLY_TQP5;    break; // fork(trellis)
+            case GGML_TYPE_TQP6:    ftype = LLAMA_FTYPE_MOSTLY_TQP6;    break; // fork(trellis)
+            case GGML_TYPE_TQP7:    ftype = LLAMA_FTYPE_MOSTLY_TQP7;    break; // fork(trellis)
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));

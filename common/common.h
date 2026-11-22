@@ -359,10 +359,16 @@ struct common_params_speculative_draft {
 
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
+    int32_t n_batch = 0; // logical maximum batch size of the draft context (0 - use the target's n_batch)
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    // fork(spec-adaptive) begin
+    // size each draft from measured acceptance instead of always drafting n_max
+    bool adaptive = false;
+    // fork(spec-adaptive) end
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;

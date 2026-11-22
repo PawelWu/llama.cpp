@@ -31,6 +31,24 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_q2_0_ref(x, y, k);
 }
 
+// fork(trellis) begin
+void quantize_row_tq2_t(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tq2_t_ref(x, y, k);
+}
+
+void quantize_row_tqp5(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tqp5_ref(x, y, k);
+}
+
+void quantize_row_tqp6(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tqp6_ref(x, y, k);
+}
+
+void quantize_row_tqp7(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_tqp7_ref(x, y, k);
+}
+// fork(trellis) end
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -1385,3 +1403,140 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
     assert(k % QK_K == 0);
     quantize_iq4_xs(x, y, 1, k, NULL);
 }
+// fork(trellis) begin
+// TQ2_T x Q8_0. Decode the block's 32 trellis steps to floats (same traversal as
+// dequantize_row_tq2_t), then dot against the four Q8_0 blocks covering it.
+void ggml_vec_dot_tq2_t_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_TQ2_T;
+    const int nb = n / qk;
+    const int nsteps = QK_TQ2_T/4;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_tq2_t * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        float w[QK_TQ2_T];
+        const uint8_t * qs = x[i].qs;
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t st = ((uint32_t) qs[(t + nsteps - 1) % nsteps] << 8) | qs[t];
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t idx = tq2t_hyb_index(2*st + h);
+                w[4*t + 2*h + 0] = GGML_CPU_FP16_TO_FP32(tq2t_lut_f16[2*idx + 0]);
+                w[4*t + 2*h + 1] = GGML_CPU_FP16_TO_FP32(tq2t_lut_f16[2*idx + 1]);
+            }
+        }
+
+        float sumb = 0.0f;
+        for (int k = 0; k < QK_TQ2_T/QK8_0; k++) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQ2_T/QK8_0) + k];
+            float acc = 0.0f;
+            for (int b = 0; b < QK8_0; ++b) {
+                acc += w[k*QK8_0 + b] * (float) yb->qs[b];
+            }
+            sumb += GGML_CPU_FP16_TO_FP32(yb->d) * acc;
+        }
+
+        sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * sumb;
+    }
+
+    *s = sumf;
+}
+// fork(trellis) end
+
+// TQP x Q8_0. Step t (0..63) yields weights 2t, 2t+1 = the first pair of
+// ggml_tq_state_i16[4*state(t)]; Q8_0 block k covers steps 16k..16k+15.
+static void ggml_vec_dot_tqp_q8_0_impl(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int kb) {
+    const int qk = QK_TQP;
+    const int nb = n / qk;
+    const int nbytes = 8*kb;
+    const size_t bsize = sizeof(ggml_half) + nbytes;
+
+    assert(n % qk == 0);
+
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++, x += bsize) {
+        // stream copy with its first 4 bytes repeated, so each window is one plain read
+        uint8_t buf[8*7 + 4];
+        memcpy(buf, x + sizeof(ggml_half), nbytes);
+        memcpy(buf + nbytes, x + sizeof(ggml_half), 4);
+        float sumb = 0.0f;
+        for (int k = 0; k < QK_TQP/QK8_0; k++) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQP/QK8_0) + k];
+            int32_t acc = 0;
+            for (int t = 16*k; t < 16*k + 16; ++t) {
+                const uint32_t off = (uint32_t) (63 - t) * (uint32_t) kb;
+                const uint8_t * p = buf + (off >> 3);
+                const uint32_t w = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16);
+                const int16_t * wv = ggml_tq_state_i16 + 4*((w >> (off & 7)) & TQ_STATE_MASK);
+                const int8_t  * q = yb->qs + 2*(t - 16*k);
+                acc += wv[0]*q[0] + wv[1]*q[1];
+            }
+            sumb += GGML_CPU_FP16_TO_FP32(yb->d) * (float) acc;
+        }
+        sumf += GGML_CPU_FP16_TO_FP32(*(const ggml_half *) x) * sumb;
+    }
+
+    *s = sumf * (1.0f / GGML_TQ_I16_SCALE);
+}
+
+void ggml_vec_dot_tqp5_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 5);
+}
+
+void ggml_vec_dot_tqp6_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 6);
+}
+
+void ggml_vec_dot_tqp7_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 7);
+}
+
+// TQ2_T / TQP6 state table: entry s holds the four codebook weights of trellis
+// state s (pair tq2t_hyb_index(2s) then pair tq2t_hyb_index(2s+1)) as int16 at scale
+// GGML_TQ_I16_SCALE (2^13). |codebook| < 4, so every value fits; fp16 codebook values
+// >= 2^-3 in magnitude are exact, smaller ones are off by at most 2^-14. Indexing by
+// state instead of by codebook pair halves the lookups per weight and removes the
+// per-state hash multiply. Filled once by ggml_cpu_tq_init (from ggml_cpu_init).
+// fork(trellis) begin
+int16_t ggml_tq_state_i16[(TQ_STATE_MASK + 1)*4];
+
+void ggml_cpu_tq_init(void) {
+    for (uint32_t st = 0; st <= TQ_STATE_MASK; ++st) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t idx = tq2t_hyb_index(2*st + h);
+            for (uint32_t j = 0; j < 2; ++j) {
+                const float v = GGML_CPU_FP16_TO_FP32(tq2t_lut_f16[2*idx + j]) * GGML_TQ_I16_SCALE;
+                ggml_tq_state_i16[4*st + 2*h + j] = (int16_t) (v < 0.0f ? v - 0.5f : v + 0.5f);
+            }
+        }
+    }
+}
+// fork(trellis) end
