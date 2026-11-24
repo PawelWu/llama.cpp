@@ -2701,6 +2701,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+    // fork(pp-dev) begin
+    add_opt(common_arg(
+        {"--ple-backend"}, "BACKEND",
+        "PLE (Per-Layer Embedding) backend (default: mmap)\n"
+        "- mmap: memory-map + lazy read (current behavior)\n"
+        "- direct-io: direct I/O + LRU row cache (agentionai style, lower memory overhead)\n",
+        [](common_params & params, const std::string & value) {
+            if (value == "mmap") {
+                params.model.ple_backend = LLAMA_PLE_BACKEND_MMAP;
+            } else if (value == "direct-io") {
+                params.model.ple_backend = LLAMA_PLE_BACKEND_DIRECT_IO;
+            } else {
+                throw std::invalid_argument("invalid value for --ple-backend: must be 'mmap' or 'direct-io'");
+            }
+        }
+    ).set_env("LLAMA_PLE_BACKEND"));
+    add_opt(common_arg(
+        {"--ple-cache-mb"}, "N",
+        "PLE direct-I/O LRU row cache size in MB (default: 180, only used with --ple-backend direct-io)",
+        [](common_params & params, int value) {
+            if (value < 64) throw std::invalid_argument("--ple-cache-mb must be >= 64");
+            params.model.ple_cache_mb = value;
+        }
+    ).set_env("LLAMA_PLE_CACHE_MB"));
+    add_opt(common_arg(
+        {"--ple-io-threads"}, "N",
+        "PLE direct-I/O thread pool size (default: 64, only used with --ple-backend direct-io)",
+        [](common_params & params, int value) {
+            if (value < 1) throw std::invalid_argument("--ple-io-threads must be >= 1");
+            params.model.ple_io_threads = value;
+        }
+    ).set_env("LLAMA_PLE_IO_THREADS"));
+    // fork(pp-dev) end
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"

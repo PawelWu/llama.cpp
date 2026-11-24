@@ -1472,6 +1472,12 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+    // fork(pp-dev) begin
+    if (ple_handle) {
+        ple_loader_free(ple_handle);
+        ple_handle = nullptr;
+    }
+    // fork(pp-dev) end
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -3618,6 +3624,11 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        // fork(pp-dev) begin
+        /*.ple_backend                 =*/ LLAMA_PLE_BACKEND_MMAP,
+        /*.ple_cache_mb                =*/ 180,
+        /*.ple_io_threads              =*/ 64,
+        // fork(pp-dev) end
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,

@@ -315,6 +315,13 @@ struct common_params_model {
 
     std::vector<std::string> shards;
 
+    // fork(pp-dev) begin
+    // PLE backend
+    enum llama_ple_backend ple_backend = LLAMA_PLE_BACKEND_MMAP;
+    int32_t ple_cache_mb = 180;
+    int32_t ple_io_threads = 64;
+    // fork(pp-dev) end
+
     std::vector<std::string> get_paths() const {
         std::vector<std::string> paths = { path };
         for (const auto & shard : shards) {

@@ -249,6 +249,14 @@ extern "C" {
         LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
     };
 
+    // fork(pp-dev) begin
+    // PLE (Per-Layer Embedding) backend selection
+    enum llama_ple_backend {
+        LLAMA_PLE_BACKEND_MMAP      = 0, // default: mmap + lazy read (current behavior)
+        LLAMA_PLE_BACKEND_DIRECT_IO = 1, // direct I/O + LRU row cache (agentionai style)
+    };
+    // fork(pp-dev) end
+
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
         LLAMA_CONTEXT_TYPE_MTP     = 1,
@@ -366,6 +374,17 @@ extern "C" {
         enum llama_load_mode  load_mode;  // how to load the model
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
+
+        // fork(pp-dev) begin
+        // PLE (Per-Layer Embedding) backend selection
+        enum llama_ple_backend ple_backend;
+
+        // PLE direct-I/O cache size in MB (only used when ple_backend == LLAMA_PLE_BACKEND_DIRECT_IO)
+        int32_t ple_cache_mb;
+
+        // PLE direct-I/O I/O thread pool size (only used when ple_backend == LLAMA_PLE_BACKEND_DIRECT_IO)
+        int32_t ple_io_threads;
+        // fork(pp-dev) end
 
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;

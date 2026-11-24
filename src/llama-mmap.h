@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string> // fork(pp-dev)
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -26,6 +27,10 @@ struct llama_file {
     size_t size() const;
 
     int file_id() const; // fileno overload
+
+    // fork(pp-dev) begin
+    const std::string & path() const; // the file name this was opened with
+    // fork(pp-dev) end
 
     void seek(size_t offset, int whence) const;
 

@@ -1708,6 +1708,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
+    // fork(pp-dev) begin
+    mparams.ple_backend    = params.model.ple_backend;
+    mparams.ple_cache_mb   = params.model.ple_cache_mb;
+    mparams.ple_io_threads = params.model.ple_io_threads;
+    // fork(pp-dev) end
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;

@@ -205,7 +205,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
-        if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+        const auto * ple_w = ml.get_weight(ple_name.c_str());
+        if (ple_w) {
             if (ple_w->tensor->ne[1] < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
@@ -213,12 +214,44 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
-        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
-        // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
-        per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
-        if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
-            throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+        // fork(pp-dev) begin
+        // direct-io backend: keep the table on disk and serve rows through an LRU cache,
+        // so it never becomes a graph tensor / mmap buffer (see docs/pp-dev-ple-direct-io.md)
+        if (ple_w && params.ple_backend == LLAMA_PLE_BACKEND_DIRECT_IO) {
+            const int64_t head_dim = ple_w->tensor->ne[0];
+            const size_t  row_size = ggml_row_size(ple_w->tensor->type, head_dim);
+            const size_t  n_rows   = (size_t) ple_w->tensor->ne[1];
+            const std::string & path = ml.files[ple_w->idx]->path();
+
+            ple_handle = ple_loader_init(path.c_str(), ple_w->offs, n_rows, row_size,
+                                         (size_t) params.ple_cache_mb, params.ple_io_threads);
+            if (!ple_handle) {
+                throw std::runtime_error(format("failed to init PLE direct-io loader for %s (%s)", ple_name.c_str(), path.c_str()));
+            }
+            ple_is_direct_io = true;
+            ple_type     = ple_w->tensor->type;
+            ple_row_size = row_size;
+
+            LLAMA_LOG_INFO("%s: PLE direct-io: %s, %zu rows x %zu B, cache %d MB, %d threads, data offset %zu\n",
+                           __func__, path.c_str(), n_rows, row_size, params.ple_cache_mb, params.ple_io_threads, ple_w->offs);
+
+            // consume the table's tensor slot without creating a graph tensor, so the loader's tensor count stays consistent
+            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                               { hparams.ple_head_dim, ple_rows }, TENSOR_SKIP);
+            per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
+            if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+            }
+        } else
+        // fork(pp-dev) end
+        {
+            per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
+                                               { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+            // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
+            per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
+            if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+            }
         }
     }
 
@@ -1281,10 +1314,14 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
+        if (model.ple_is_direct_io) {
+            return emb && emb->ne[1] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        }
         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens], direct-io only
 
     const llama_model & model;
 
@@ -1293,6 +1330,12 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+
+    // fork(pp-dev) begin
+    // direct-io gather scratch, kept so decode does not reallocate every token
+    std::vector<uint8_t> qbuf;
+    std::vector<float>   fbuf;
+    // fork(pp-dev) end
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1356,6 +1399,27 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    // fork(pp-dev) begin
+    if (model.ple_is_direct_io) {
+        // gather the rows through the on-disk LRU loader, then dequantize straight into the graph input
+        const int64_t n_rows   = (int64_t) idx.size();
+        const int64_t head_dim = hparams.ple_head_dim;
+
+        qbuf.resize((size_t) n_rows * model.ple_row_size);
+        ple_get_rows(model.ple_handle, reinterpret_cast<const uint32_t *>(idx.data()), (size_t) n_rows, qbuf.data());
+
+        fbuf.resize((size_t) n_rows * head_dim);
+        const struct ggml_type_traits * tr = ggml_get_type_traits(model.ple_type);
+        GGML_ASSERT(tr && tr->to_float);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            tr->to_float(qbuf.data() + (size_t) r * model.ple_row_size, fbuf.data() + (size_t) r * head_dim, head_dim);
+        }
+
+        ggml_backend_tensor_set(emb, fbuf.data(), 0, fbuf.size() * sizeof(float));
+        return;
+    }
+    // fork(pp-dev) end
+
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
@@ -1406,13 +1470,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * emb;
+    // fork(pp-dev) begin
+    if (model.ple_is_direct_io) {
+        // the gather happens host-side in set_input(), so the table never enters the graph
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb);
+        emb = ple_inp->emb;
+    } else
+    // fork(pp-dev) end
+    {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, ple_inp->rows);
+    }
     res->add_input(std::move(ple_inp));
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-ple.h" // fork(pp-dev)
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
@@ -904,6 +905,14 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+
+    // fork(pp-dev) begin
+    // PLE direct-I/O backend handle
+    struct ple_loader * ple_handle = nullptr;
+    bool ple_is_direct_io = false;
+    enum ggml_type ple_type = GGML_TYPE_F32; // quant type of the on-disk PLE table
+    size_t         ple_row_size = 0;         // bytes per on-disk PLE row
+    // fork(pp-dev) end
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;

@@ -649,6 +649,10 @@ llama_file::~llama_file() = default;
 size_t llama_file::tell() const { return pimpl->tell(); }
 size_t llama_file::size() const { return pimpl->size; }
 
+// fork(pp-dev) begin
+const std::string & llama_file::path() const { return pimpl->fname; }
+// fork(pp-dev) end
+
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 

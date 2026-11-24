@@ -198,6 +198,8 @@ add_library(ggml-base
             # fork(pp-dev) begin
             ggml-backend-pp-dev.h
             ggml-backend-pp-dev.cpp
+            ggml-ple.cpp
+            ../include/ggml-ple.h
             # fork(pp-dev) end
             ggml-opt.cpp
             ggml-threading.cpp
