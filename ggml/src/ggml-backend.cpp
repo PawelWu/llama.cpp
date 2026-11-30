@@ -29,6 +29,22 @@
 #include <sys/sysctl.h>
 #endif
 
+// fork(instrument) begin
+// GGML_SCHED_SPLIT_PROFILE=1 attributes the per-ubatch time of the scheduler split loop:
+// device drains, event waits, blocking copies and submits. opt-in, one scheduler thread
+static bool ggml_sched_split_profile_on() {
+    static const bool on = getenv("GGML_SCHED_SPLIT_PROFILE") != NULL;
+    return on;
+}
+
+static uint64_t g_prof_drain_n  = 0;
+static uint64_t g_prof_drain_us = 0;
+static uint64_t g_prof_event_n  = 0;
+static uint64_t g_prof_event_us = 0;
+static uint64_t g_prof_copy_n   = 0;
+static uint64_t g_prof_copy_us  = 0;
+// fork(instrument) end
+
 
 // backend buffer type
 
@@ -773,6 +789,16 @@ void ggml_backend_synchronize(ggml_backend_t backend) {
         return;
     }
 
+    // fork(instrument) begin
+    if (ggml_sched_split_profile_on()) {
+        const int64_t t0 = ggml_time_us();
+        backend->iface.synchronize(backend);
+        g_prof_drain_n++;
+        g_prof_drain_us += ggml_time_us() - t0;
+        return;
+    }
+    // fork(instrument) end
+
     backend->iface.synchronize(backend);
 }
 
@@ -924,6 +950,15 @@ void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t b
     // to simulate the same behavior, we need to synchronize both backends first, and do a blocking copy
     ggml_backend_synchronize(backend_src);
     ggml_backend_synchronize(backend_dst);
+    // fork(instrument) begin
+    if (ggml_sched_split_profile_on()) {
+        const int64_t t0 = ggml_time_us();
+        ggml_backend_tensor_copy(src, dst);
+        g_prof_copy_n++;
+        g_prof_copy_us += ggml_time_us() - t0;
+        return;
+    }
+    // fork(instrument) end
     ggml_backend_tensor_copy(src, dst);
 }
 
@@ -954,6 +989,16 @@ void ggml_backend_event_record(ggml_backend_event_t event, ggml_backend_t backen
 void ggml_backend_event_synchronize(ggml_backend_event_t event) {
     GGML_ASSERT(event);
     GGML_ASSERT(event->device->iface.event_synchronize);
+
+    // fork(instrument) begin
+    if (ggml_sched_split_profile_on()) {
+        const int64_t t0 = ggml_time_us();
+        event->device->iface.event_synchronize(event->device, event);
+        g_prof_event_n++;
+        g_prof_event_us += ggml_time_us() - t0;
+        return;
+    }
+    // fork(instrument) end
 
     event->device->iface.event_synchronize(event->device, event);
 }
@@ -1239,6 +1284,7 @@ struct ggml_backend_sched {
 
     bool op_offload;
     int offload_backend_id; // fork(pp-dev): backend chosen through ggml_backend_sched_set_offload_backend, -1 = disabled
+    bool pp_dev_disabled; // fork(pp-dev): set after an over-split, keeps pp-dev off for this context
 
     int debug;
 
@@ -1821,6 +1867,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
+                        // fork(instrument) begin
+                        // name the tensors that the scheduler copies across backends, with their size:
+                        // a whole-model or whole-buffer copy here costs seconds per ubatch and leaves no trace
+                        static const bool log_copies = getenv("GGML_SCHED_LOG_COPIES") != NULL;
+                        if (log_copies) {
+                            GGML_LOG_INFO("%s: split %d on %s copies input %s (%.2f MiB) from %s\n", __func__,
+                                    i_split, ggml_backend_name(backend), src->name,
+                                    ggml_nbytes(src) / 1048576.0,
+                                    ggml_backend_name(sched->backends[src_backend_id]));
+                        }
+                        // fork(instrument) end
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
@@ -2240,16 +2297,42 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// fork(instrument) begin
+// a split that takes seconds is the prefill stall: log which backend and how many nodes, so a
+// silent multi-minute ubatch names its own phase instead of leaving an empty log window.
+// off unless GGML_SCHED_SLOW_SPLIT_MS is set
+static int64_t ggml_sched_slow_us() {
+    static const int64_t slow_us = []() {
+        const char * env = getenv("GGML_SCHED_SLOW_SPLIT_MS");
+        return env ? (int64_t) atoll(env) * 1000 : 0;
+    }();
+    return slow_us;
+}
+// fork(instrument) end
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
 
+    const int64_t slow_split_us = ggml_sched_slow_us(); // fork(instrument)
+
+    // fork(instrument) begin
+    const bool prof = ggml_sched_split_profile_on();
+    int64_t prof_sync_us   = 0;
+    int64_t prof_copy_us   = 0;
+    int64_t prof_submit_us = 0;
+    const int64_t prof_t0  = prof ? ggml_time_us() : 0;
+    // fork(instrument) end
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        const int64_t t_split_us = ggml_time_us(); // fork(instrument)
+        int64_t prof_mark = prof ? ggml_time_us() : 0; // fork(instrument)
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2260,6 +2343,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
         }
+
+        // fork(instrument) begin
+        if (prof) {
+            prof_sync_us += ggml_time_us() - prof_mark;
+            prof_mark = ggml_time_us();
+        }
+        // fork(instrument) end
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
@@ -2278,6 +2368,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
+
+        // fork(instrument) begin
+        if (prof) {
+            prof_copy_us += ggml_time_us() - prof_mark;
+            prof_mark = ggml_time_us();
+        }
+        // fork(instrument) end
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -2323,8 +2420,55 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
+        // fork(instrument) begin
+        if (prof) {
+            prof_submit_us += ggml_time_us() - prof_mark;
+        }
+        // fork(instrument) end
+
+        // fork(instrument) begin
+        if (slow_split_us > 0) {
+            const int64_t dt_us = ggml_time_us() - t_split_us;
+            if (dt_us >= slow_split_us) {
+                static int n_logged = 0;
+                if (n_logged < 32) {
+                    n_logged++;
+                    GGML_LOG_WARN("%s: slow split %d/%d on %s, nodes = %d, inputs = %d: %lld ms\n", __func__,
+                            split_id, sched->n_splits, ggml_backend_name(split_backend),
+                            split->graph.n_nodes, split->n_inputs, (long long) (dt_us / 1000));
+                    if (n_logged == 32) {
+                        GGML_LOG_WARN("%s: slow split log limit reached, suppressing further lines\n", __func__);
+                    }
+                }
+            }
+        }
+        // fork(instrument) end
+
         prev_backend_id = split_backend_id;
     }
+
+    // fork(instrument) begin
+    if (prof) {
+        const int64_t total_us = ggml_time_us() - prof_t0;
+        const int64_t other_us = total_us - prof_sync_us - prof_copy_us - prof_submit_us;
+        GGML_LOG_INFO("%s: ubatch splits = %d | loop sync = %.1f ms, copy = %.1f ms, submit = %.1f ms, other = %.1f ms"
+                " | drains = %llu (%.1f ms), event waits = %llu (%.1f ms), blocking copies = %llu (%.1f ms)\n",
+                __func__, sched->n_splits,
+                prof_sync_us   / 1000.0,
+                prof_copy_us   / 1000.0,
+                prof_submit_us / 1000.0,
+                other_us       / 1000.0,
+                (unsigned long long) g_prof_drain_n, g_prof_drain_us / 1000.0,
+                (unsigned long long) g_prof_event_n, g_prof_event_us / 1000.0,
+                (unsigned long long) g_prof_copy_n,  g_prof_copy_us  / 1000.0);
+        g_prof_drain_n  = 0;
+        g_prof_drain_us = 0;
+        g_prof_event_n  = 0;
+        g_prof_event_us = 0;
+        g_prof_copy_n   = 0;
+        g_prof_copy_us  = 0;
+    }
+    // fork(instrument) end
 
     return GGML_STATUS_SUCCESS;
 }
@@ -2492,7 +2636,38 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    // fork(pp-dev) begin: set_offload_backend re-arms pp-dev on every ubatch, keep it off once the
+    // context has shown that it splits into too many tiny pieces (see the guard below)
+    if (sched->pp_dev_disabled) {
+        sched->offload_backend_id = -1;
+    }
+    // fork(pp-dev) end
+
     ggml_backend_sched_split_graph(sched, graph);
+
+    // fork(pp-dev) begin: fail-fast guard. when the offload backend takes most of the graph, the
+    // per-split copies cost more than the offload saves. the current graph still runs correctly,
+    // pp-dev is dropped from the next ubatch on
+    if (sched->offload_backend_id >= 0) {
+        static const int max_splits = []() {
+            const char * env = getenv("GGML_PP_DEV_MAX_SPLITS");
+            return env ? atoi(env) : 100;
+        }();
+
+        int n_offload_splits = 0;
+        for (int i = 0; i < sched->n_splits; i++) {
+            if (sched->splits[i].backend_id == sched->offload_backend_id) {
+                n_offload_splits++;
+            }
+        }
+
+        if (n_offload_splits > max_splits) {
+            GGML_LOG_WARN("%s: offload backend %s has %d splits (limit %d), disabling pp-dev for this context\n",
+                    __func__, ggml_backend_name(sched->backends[sched->offload_backend_id]), n_offload_splits, max_splits);
+            sched->pp_dev_disabled = true;
+        }
+    }
+    // fork(pp-dev) end
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
@@ -2504,8 +2679,25 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 }
 
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    // fork(instrument) begin
+    const int64_t t_start_us = ggml_time_us();
+    // fork(instrument) end
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
+    // fork(instrument) begin
+    const int64_t t_sync_us = ggml_time_us();
+    // fork(instrument) end
     ggml_backend_sched_synchronize(sched);
+    // fork(instrument) begin
+    const int64_t t_end_us = ggml_time_us();
+    const int64_t slow_us = ggml_sched_slow_us();
+    if (slow_us > 0 && t_end_us - t_start_us >= slow_us) {
+        GGML_LOG_WARN("%s: slow graph: nodes = %d, splits = %d, submit = %lld ms, sync = %lld ms, total = %lld ms\n",
+                __func__, graph->n_nodes, sched->n_splits,
+                (long long) ((t_sync_us - t_start_us) / 1000),
+                (long long) ((t_end_us - t_sync_us) / 1000),
+                (long long) ((t_end_us - t_start_us) / 1000));
+    }
+    // fork(instrument) end
     return err;
 }
 
@@ -2527,7 +2719,16 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     for (int i = 0; i < sched->n_backends; i++) {
+        const int64_t t_sync_us = ggml_time_us(); // fork(instrument)
         ggml_backend_synchronize(sched->backends[i]);
+        // fork(instrument) begin
+        const int64_t dt_us = ggml_time_us() - t_sync_us;
+        const int64_t slow_us = ggml_sched_slow_us();
+        if (slow_us > 0 && dt_us >= slow_us) {
+            GGML_LOG_WARN("%s: slow synchronize %s: %lld ms\n", __func__,
+                    ggml_backend_name(sched->backends[i]), (long long) (dt_us / 1000));
+        }
+        // fork(instrument) end
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
