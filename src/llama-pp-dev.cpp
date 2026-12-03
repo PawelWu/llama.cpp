@@ -28,6 +28,43 @@ void set_offload_backend(ggml_backend_sched_t sched, const std::vector<ggml_back
     LLAMA_LOG_WARN("%s: %s is not used by this context, ignoring\n", __func__, ggml_backend_dev_name(pp_backend));
 }
 
+bool lazy_buffer_on() {
+    return getenv("GGML_PP_LAZY_BUFFER") != nullptr;
+}
+
+bool lazy_keep_reserve() {
+    return getenv("GGML_PP_LAZY_KEEP_RESERVE") != nullptr;
+}
+
+size_t release_buffer(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends,
+    ggml_backend_dev_t pp_backend, uint32_t n_tokens, bool force) {
+    if (!pp_backend || !lazy_buffer_on()) {
+        return 0;
+    }
+
+    if (force && lazy_keep_reserve()) {
+        return 0;
+    }
+
+    // a prefill ubatch uses the buffer, so only batches that keep pp-dev off may release it
+    if (!force && n_tokens >= PP_BACKEND_MIN_BATCH) {
+        return 0;
+    }
+
+    // the buffer may hold tensors of the graph when pp-dev was dropped, keep it then
+    if (!force && ggml_backend_sched_offload_backend_disabled(sched)) {
+        return 0;
+    }
+
+    for (auto & backend : backends) {
+        if (ggml_backend_get_device(backend) == pp_backend) {
+            return ggml_backend_sched_release_buffer(sched, backend);
+        }
+    }
+
+    return 0;
+}
+
 // see the declaration comment in llama-pp-dev.h
 bool build_resident_overrides(ggml_backend_dev_t pp_dev, int n_layer_all,
     const std::function<ggml_backend_dev_t(int)> & layer_dev,

@@ -66,6 +66,14 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n);
 void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n);
 void ggml_vk_buffer_copy_n(const vk_buffer_copy_region * regions, size_t n);
 bool ggml_vk_pp_dev_host_stage(const vk_buffer & src); // fork(pp-dev)
+// fork(pp-dev) begin
+void ggml_vk_pp_dev_log_mem(const char * what, size_t size, vk::MemoryPropertyFlags flags);
+void ggml_vk_pp_dev_log_mem_types(const vk::PhysicalDevice & pd);
+void ggml_vk_pp_dev_log_budget(const vk_device & dev, const char * what);
+void ggml_vk_pp_dev_vram_test(vk_device & dev);
+void ggml_vk_pp_dev_profile_sync(int64_t memcpy_us, int64_t wait_us);
+void ggml_vk_pp_dev_profile_copy(const vk_device & dst, size_t bytes, bool host_stage, int64_t us);
+// fork(pp-dev) end
 void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size);
 void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size);
 vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, size_t size);

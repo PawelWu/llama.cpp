@@ -5007,6 +5007,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
         device->physical_device = physical_devices[dev_num];
+        ggml_vk_pp_dev_log_mem_types(device->physical_device); // fork(pp-dev)
+        ggml_vk_pp_dev_log_budget(device, "init"); // fork(pp-dev)
         const std::vector<vk::ExtensionProperties> ext_props = device->physical_device.enumerateDeviceExtensionProperties();
 
         device->architecture = get_device_architecture(device->physical_device);
@@ -15454,6 +15456,8 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
         return nullptr;
     }
 
+    ggml_vk_pp_dev_log_mem((ctx->name + " host buffer").c_str(), size, dev_buffer->memory_property_flags); // fork(pp-dev)
+
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
@@ -17648,6 +17652,8 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     if (!ctx->device->support_async) {
         vk_backend->iface.get_tensor_async = nullptr;
     }
+
+    ggml_vk_pp_dev_vram_test(ctx->device); // fork(pp-dev)
 
     return vk_backend;
 }

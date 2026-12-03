@@ -2189,8 +2189,18 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
     }
 
+    // fork(alloc) begin: a released slot must be reserved again before any tensor is placed in it
+    bool buffer_missing = false;
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (!ggml_gallocr_has_buffer(sched->galloc, i)) {
+            buffer_missing = true;
+            break;
+        }
+    }
+    // fork(alloc) end
+
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    if (backend_ids_changed || buffer_missing || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -2629,6 +2639,33 @@ ggml_backend_sched_t ggml_backend_sched_new(
 // fork(pp-dev) begin
 void ggml_backend_sched_set_offload_backend(ggml_backend_sched_t sched, ggml_backend_t backend) {
     sched->offload_backend_id = backend ? ggml_backend_sched_backend_id(sched, backend) : -1;
+}
+
+size_t ggml_backend_sched_release_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+
+    const int backend_id = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_id >= 0 && backend_id < sched->n_backends);
+
+    // the buffer may still be read by a compute that was submitted and not waited for
+    ggml_backend_synchronize(backend);
+
+    const size_t size = ggml_gallocr_get_buffer_size(sched->galloc, backend_id);
+    if (size == 0) {
+        return 0;
+    }
+
+    ggml_gallocr_release_buffer(sched->galloc, backend_id);
+
+    GGML_LOG_INFO("%s: released %s buffer (%.2f MiB)\n", __func__,
+            ggml_backend_buft_name(sched->bufts[backend_id]), size / 1024.0 / 1024.0);
+
+    return size;
+}
+
+bool ggml_backend_sched_offload_backend_disabled(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->pp_dev_disabled;
 }
 // fork(pp-dev) end
 

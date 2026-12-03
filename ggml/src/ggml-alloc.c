@@ -1307,6 +1307,32 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
 }
 
+// fork(alloc) begin: release a single buffer slot back to the backend
+bool ggml_gallocr_has_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    return galloc->buffers[buffer_id] != NULL;
+}
+
+// the slot is rebuilt by the next ggml_gallocr_reserve_n, which treats a NULL buffer as a realloc
+void ggml_gallocr_release_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+
+    struct vbuffer * buf = galloc->buffers[buffer_id];
+    if (buf == NULL) {
+        return;
+    }
+
+    // slots with the same buffer type alias one vbuffer, clear all of them
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] == buf) {
+            galloc->buffers[i] = NULL;
+        }
+    }
+
+    ggml_vbuffer_free(buf);
+}
+// fork(alloc) end
+
 // utils
 
 static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(

@@ -17,6 +17,20 @@ namespace llama_pp_dev {
 void set_offload_backend(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends,
     ggml_backend_dev_t pp_backend, uint32_t n_tokens);
 
+// free the compute buffer of the pp backend when the ubatch does not use it, so the memory goes
+// back to the device between prefill bursts. gated by GGML_PP_LAZY_BUFFER, `force` also releases
+// for prefill-sized batches (used once after the reserve). returns the number of bytes released
+size_t release_buffer(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends,
+    ggml_backend_dev_t pp_backend, uint32_t n_tokens, bool force);
+
+// GGML_PP_LAZY_BUFFER is set: the pp buffer may be released on purpose, so its size is not fixed
+bool lazy_buffer_on();
+
+// GGML_PP_LAZY_KEEP_RESERVE is set: keep the buffer that the reserve planned instead of releasing
+// it there. releasing it makes the first prefill ubatch plan a smaller buffer after other models
+// loaded, which measured slower on a device shared with a draft model
+bool lazy_keep_reserve();
+
 // value-based on purpose: an env var set to an empty string is still "set", and a batch `set VAR=`
 // that keeps the trailing space is easy to get wrong. GGML_PP_NORESV_FIX=1 keeps the old behavior
 bool rearm_after_reserve();

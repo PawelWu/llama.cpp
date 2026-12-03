@@ -651,6 +651,15 @@ llama_context::~llama_context() {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
 
+            // fork(pp-dev) begin
+            // with GGML_PP_LAZY_BUFFER the pp buffer is released between prefill batches, so its
+            // size follows the last ubatch and no longer the reserved worst case
+            if (llama_pp_dev::lazy_buffer_on() && cparams.pp_backend &&
+                    ggml_backend_get_device(backend) == cparams.pp_backend) {
+                continue;
+            }
+            // fork(pp-dev) end
+
             const size_t size_exp = backend_buf_exp_size[i];
             const size_t size_act = ggml_backend_sched_get_buffer_size(sched.get(), backend);
             if (size_exp == size_act) {
@@ -973,6 +982,12 @@ void llama_context::sched_reserve() {
                 val(n_inputs_pp, n_inputs_tg).c_str(),
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
+
+    // fork(pp-dev) begin
+    // do not keep the pp compute buffer resident after the reserve: it is only used by prefill
+    // ubatches and is allocated again by the first one. models loaded after this get the memory
+    llama_pp_dev::release_buffer(sched.get(), backend_ptrs, cparams.pp_backend, 0, true);
+    // fork(pp-dev) end
 
     const int64_t t_end_us = ggml_time_us();
 
@@ -1884,6 +1899,8 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    const int64_t t_ubatch_us = ggml_time_us(); // fork(instrument)
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1912,6 +1929,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // fork(pp-dev) end
 
         ggml_backend_sched_reset(sched.get());
+        // fork(pp-dev) begin
+        // decode batches keep pp-dev off, so the weight copies of the pp buffer are not needed
+        // until the next prefill: free them instead of keeping them reserved for the whole run
+        llama_pp_dev::release_buffer(sched.get(), backend_ptrs, cparams.pp_backend, ubatch.n_tokens, false);
+        // fork(pp-dev) end
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
@@ -1935,6 +1957,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+    const int64_t t_build_us = ggml_time_us(); // fork(instrument)
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -1945,12 +1969,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t t_inputs_us = ggml_time_us(); // fork(instrument)
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
     }
+
+    // fork(instrument) begin
+    // a prefill ubatch that takes seconds with no other log line needs its own phase named:
+    // build/alloc, set_inputs (PLE reads, host copies) or the compute submit (pp-dev copies)
+    {
+        const int64_t t_end_us = ggml_time_us();
+        if (t_end_us - t_ubatch_us >= 10000000) {
+            LLAMA_LOG_WARN("%s: slow ubatch: %d tokens, build = %lld ms, set_inputs = %lld ms, submit = %lld ms\n",
+                    __func__, (int) ubatch.n_tokens,
+                    (long long) ((t_build_us  - t_ubatch_us) / 1000),
+                    (long long) ((t_inputs_us - t_build_us)  / 1000),
+                    (long long) ((t_end_us    - t_inputs_us) / 1000));
+        }
+    }
+    // fork(instrument) end
 
     ret = GGML_STATUS_SUCCESS;
 

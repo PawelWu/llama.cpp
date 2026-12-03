@@ -353,9 +353,23 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
         // RMS per hc stream of the trunk residual, so the gammas load as [n_embd, hc] like the mixer norms
         nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
-        nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
-        nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
-        nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+        // fork(pp-dev) begin
+        // older MTP-only files keep the block's final mixer in output_hc_*; graph_mtp falls back to it
+        nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_NOT_REQUIRED | TENSOR_ALLOW_RESHAPE);
+        nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags | TENSOR_NOT_REQUIRED);
+        nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags | TENSOR_NOT_REQUIRED);
+
+        if (ml.load_mtp) {
+            const bool has_nextn = nextn.hc_head_norm && nextn.hc_head_down && nextn.hc_head_up;
+            const bool has_old   = hc_head_norm && hc_head_down && hc_head_up;
+            if (!has_nextn && (nextn.hc_head_norm || nextn.hc_head_down || nextn.hc_head_up)) {
+                throw std::runtime_error(format("MTP block %d has an incomplete nextn.hc_head_{norm,down,up} set", il));
+            }
+            if (!has_nextn && !has_old) {
+                throw std::runtime_error(format("MTP block %d has no final mixer: need blk.%d.nextn.hc_head_* or output_hc_*", il, il));
+            }
+        }
+        // fork(pp-dev) end
     }
 }
 
@@ -623,8 +637,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
+    // fork(pp-dev) begin
+    // the block mixer may be absent in older MTP-only files (kept in output_hc_*)
+    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm &&
             "MTP block missing, load the model with MTP enabled");
+    // fork(pp-dev) end
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
 
@@ -655,7 +672,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
 
     llm_graph_input_kpool * inp_kpool = nullptr;
-    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0) {
+    // the nextn layer is dense unless its ratio asks for QSA, and k-pool inputs stay unallocated with no consumer
+    if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
         GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb);
@@ -691,9 +709,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
+    // fork(pp-dev) begin
+    // the block's own mixer, or output_hc_* in an older MTP-only file
+    const bool nextn_head = layer.nextn.hc_head_norm != nullptr;
     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
-            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
+            nextn_head ? layer.nextn.hc_head_norm : model.hc_head_norm,
+            nextn_head ? layer.nextn.hc_head_down : model.hc_head_down,
+            nextn_head ? layer.nextn.hc_head_up   : model.hc_head_up,
             nullptr, nullptr, il);
+    // fork(pp-dev) end
     cur = head_mix.cur;
     cb(cur, "result_norm", -1);
     res->t_embd = cur;

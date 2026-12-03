@@ -363,6 +363,11 @@ extern "C" {
     // ignored if the backend is not in the scheduler
     // pass NULL to disable the forced offload again
     GGML_API void                 ggml_backend_sched_set_offload_backend(ggml_backend_sched_t sched, ggml_backend_t backend);
+    // free the compute buffer of this backend, the next graph that uses it reserves it again.
+    // returns the number of bytes released
+    GGML_API size_t               ggml_backend_sched_release_buffer(ggml_backend_sched_t sched, ggml_backend_t backend);
+    // true once the scheduler dropped the offload backend for this context (too many splits)
+    GGML_API bool                 ggml_backend_sched_offload_backend_disabled(ggml_backend_sched_t sched);
     // fork(pp-dev) end
 
     // Initialize backend buffers from a measure graph

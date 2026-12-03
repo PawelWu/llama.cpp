@@ -391,6 +391,7 @@ void ggml_vk_ensure_sync_staging_buffer(vk_device& device, size_t size) {
         device->sync_staging = ggml_vk_create_buffer_check(device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        ggml_vk_pp_dev_log_mem((device->name + " sync staging").c_str(), size, device->sync_staging->memory_property_flags); // fork(pp-dev)
     }
 }
 
@@ -401,6 +402,7 @@ void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t si
         ctx->sync_staging = ggml_vk_create_buffer_check(ctx->device, size,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        ggml_vk_pp_dev_log_mem((ctx->device->name + " sync staging").c_str(), size, ctx->sync_staging->memory_property_flags); // fork(pp-dev)
     }
 }
 
@@ -413,6 +415,7 @@ static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & p
 static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
     ggml_vk_ctx_end(subctx);
 
+    const int64_t pp_t0 = ggml_time_us(); // fork(pp-dev)
     for (auto & cpy : subctx->in_memcpys) {
         memcpy(cpy.dst, cpy.src, cpy.n);
     }
@@ -421,14 +424,21 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
         memset(mset.dst, mset.val, mset.n);
     }
 
+    const int64_t pp_t1 = ggml_time_us(); // fork(pp-dev)
     ggml_vk_submit(subctx, device->fence);
     VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "vk_submit_sync waitForFences", device);
+    const int64_t pp_t2 = ggml_time_us(); // fork(pp-dev)
     device->device.resetFences({ device->fence });
     ggml_vk_queue_command_pools_cleanup(device);
 
     for (auto & cpy : subctx->out_memcpys) {
         memcpy(cpy.dst, cpy.src, cpy.n);
     }
+
+    // fork(pp-dev) begin
+    const int64_t pp_t3 = ggml_time_us();
+    ggml_vk_pp_dev_profile_sync((pp_t1 - pp_t0) + (pp_t3 - pp_t2), pp_t2 - pp_t1);
+    // fork(pp-dev) end
 }
 
 static void ggml_vk_buffer_write_nc_async(ggml_backend_vk_context * ctx, vk_context& subctx, vk_buffer& dst, size_t offset, const ggml_tensor * tensor, bool sync_staging = false) {
@@ -800,7 +810,9 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
 
         // fork(pp-dev) begin: read mapped source directly when it is uncached host memory
         // only cached host memory may be read by the CPU - see ggml_vk_pp_dev_host_stage
-        if (ggml_vk_pp_dev_host_stage(src)) {
+        const int64_t pp_c0 = ggml_time_us();
+        const bool pp_host_stage = ggml_vk_pp_dev_host_stage(src);
+        if (pp_host_stage) {
             // Copy to dst buffer straight from the mapped source
             ggml_vk_buffer_write(dst, dst_offset, (const uint8_t *) src->ptr + src_offset, size);
         } else {
@@ -813,6 +825,7 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
             // Copy to dst buffer
             ggml_vk_buffer_write(dst, dst_offset, src->device->sync_staging->ptr, size);
         }
+        ggml_vk_pp_dev_profile_copy(dst->device, size, pp_host_stage, ggml_time_us() - pp_c0);
         // fork(pp-dev) end
     }
 }
