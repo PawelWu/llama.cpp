@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string> // fork(pp-dev)
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -28,10 +27,6 @@ struct llama_file {
 
     int file_id() const; // fileno overload
 
-    // fork(pp-dev) begin
-    const std::string & path() const; // the file name this was opened with
-    // fork(pp-dev) end
-
     void seek(size_t offset, int whence) const;
 
     void read_raw(void * ptr, size_t len);
@@ -43,6 +38,7 @@ struct llama_file {
     void write_u32(uint32_t val) const;
 
     size_t read_alignment() const;
+    const char * path() const;
     bool has_direct_io() const;
 private:
     struct impl;
