@@ -3810,11 +3810,11 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
         case PROJECTOR_TYPE_ZONOS3_GEN:
             {
                 // codebook heads + ZAC codec decoder, 5 stages upsampled x2 between them
-                const int64_t n_vocab = 16;    // per codebook, the codec tables have 4096 rows
-                const int64_t n_cb    = 10;
-                const int64_t n_sem   = 16;
-                const int64_t n_lat   = 16;
-                const int64_t d       = 64;    // one head of 64
+                static constexpr int64_t n_vocab = 16;    // per codebook, the codec tables have 4096 rows
+                static constexpr int64_t n_cb    = 10;
+                static constexpr int64_t n_sem   = 16;
+                static constexpr int64_t n_lat   = 16;
+                static constexpr int64_t d       = 64;    // one head of 64
                 hp.n_embd  = hp.n_proj;
                 hp.n_layer = 0;
                 add_gen_audio_kv(w, proj, hp);
@@ -3868,7 +3868,7 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
                 w.tensor(p + ".head.out.bias", {736 + 2208 + 4});
                 w.tensor(p + ".mixer.weight", {5, 2});
                 w.tensor(p + ".resample.weight", {738, 735});
-                tm.gen = [n_vocab, n_cb](mtmd_context * ctx, std::vector<float> & out) {
+                tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     if (!st) {
                         return false;
@@ -4270,15 +4270,15 @@ static bool make_mmproj_g6(projector_type proj, mmproj_writer & w, test_model & 
         case PROJECTOR_TYPE_CHATTERBOX:
             {
                 // flow decoder + vocoder from a predefined voice, the meanflow variant (2 steps, time embed mixer)
-                const int64_t n_codes = 64;
-                const int     n_tok   = 4;
+                static constexpr int64_t n_codes = 64;
+                static constexpr int     n_tok   = 4;
                 g6_chatterbox_gen(w, hp, n_codes, 0, true, false);
                 std::vector<int32_t> ids = g6_codes(n_tok, (int32_t) n_codes, 7);
                 g6_tensor_data(w, "voice.v0", {hp.n_proj, 2}, g6_normal(2 * hp.n_proj, "cbx.voice.rows"));
                 g6_tensor_data(w, "voice.v0.ref_tokens", {n_tok}, std::vector<float>(ids.begin(), ids.end()));
                 g6_tensor_data(w, "voice.v0.ref_feat", {80, 2 * n_tok}, g6_normal(80 * 2 * n_tok, "cbx.voice.feat"));
                 g6_tensor_data(w, "voice.v0.ref_spk", {192}, g6_normal(192, "cbx.voice.spk"));
-                tm.gen = [n_codes](mtmd_context * ctx, std::vector<float> & out) {
+                tm.gen = [](mtmd_context * ctx, std::vector<float> & out) {
                     auto st = g6_gen_state(ctx);
                     mtmd::bitmap voice(mtmd_gen_audio_get_voice(ctx, "v0"));
                     if (!st || !voice.ptr) {
