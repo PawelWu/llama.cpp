@@ -472,6 +472,87 @@ Expected behavior:
 - PP uses `Vulkan0` with copied host weights
 - do not add `--pp-dev-resident` here unless `Vulkan0` is also in `-dev` and has assigned layers
 
+## Share of prefill spent in the weight copies
+
+`Qwen3.8-Flash-Next-Gyro-Coder-L-TQ3_0` (noPLE) + PLE shard, `-dev Vulkan1 --pp-dev Vulkan0`,
+`prompt_small.txt` (353 prompt tokens, one ubatch = 307 tokens), `-n 0`, build 13174:
+
+| env | prompt eval | t/s |
+| --- | --- | --- |
+| none | 20.85 s | 16.7 |
+| `GGML_VK_HOST_STAGE=1` | 16.13 s | 21.9 |
+| `GGML_VK_HOST_STAGE=1 GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` | 19.84 s | 17.8 |
+
+So the host-stage path is worth about 20 percent at this batch size, and the async transfer
+queue is slower here: the copies are still blocking, so the extra semaphore round trip per
+copy only adds cost. `slow ubatch: submit = 10.4 s` of the 16.1 s, the rest is graph build and
+input copies.
+
+About 12.2 GiB per ubatch move through the multi-device copy path (one full pass over the
+model), at 5-6.5 GB/s. That is close to PCIe 4.0 x8 after counting the source read and the
+destination write, so the copy is at the bus limit and the only remaining lever is overlap.
+
+## Why per-split double buffering needs a second arena
+
+A temporary log in `ggml_backend_sched_copy_input` printed the destination of each weight copy.
+Consecutive splits reuse the same destination offset:
+
+```text
+split 4  on Vulkan0, blk.0.hc_attn_down.weight -> off 3710848 size 3481600
+split 5  on Vulkan0, blk.0.hc_attn_up.weight   -> off 3710848 size 3481600
+split 16 on Vulkan0, blk.0.attn_gate.weight    -> off 5173120 size 16711680
+split 17 on Vulkan0, blk.0.ssm_out.weight      -> off 5173120 size 16711680
+```
+
+`ggml-alloc` packs all splits into one pp backend compute buffer and reuses a region once the
+split that owned it is done. Overlapping split k+1's upload with split k's compute therefore
+overwrites split k's weights while the GPU still reads them, unless the copies get a second
+bank. The uploads also have to be submitted early on the transfer queue to overlap at all, and
+the blocking submit path is the only one that is correct today, so the two changes belong
+together.
+
+## Two-bank weight pipeline (implemented, off by default)
+
+`GGML_PP_TWO_BANKS=1` turns it on. It is the concrete form of double buffering for pp-dev:
+
+- `llama_context` creates a second backend instance on the pp device. Both instances hold no
+  weights, they are scheduler targets only.
+- The second instance gets a copy of the device buffer type (`llama_pp_dev::clone_buffer_type`).
+  `ggml_gallocr_new_n` hands one buffer to all backends that share a buffer type pointer, so
+  without the clone the two banks would share one compute buffer.
+- Placement alternates by layer parity (`ggml_backend_pp_dev_tensor_layer`, `blk.<n>.` for
+  weights and `-<n>` for graph-named ops), so a layer never shares a bank with its neighbours.
+- At the first split of a layer the scheduler uploads the *next* layer's host weights into the
+  other bank (`ggml_backend_sched_pp_dev_prefetch`), then this layer computes.
+- Uploads are tracked per (tensor, backend) in `sched->pp_prefetched`, so a weight shared by
+  several splits of the same bank is uploaded once and splits on other banks still copy it.
+
+Measured on the pp-dev preset, 353-token prompt, same binary:
+
+| config | prompt eval | t/s | output |
+| --- | --- | --- | --- |
+| one bank (default) | 16.3-17.1 s | 20.6-21.7 | text |
+| `GGML_PP_TWO_BANKS=1` | 17.5 s | 20.2 | same text |
+| `GGML_PP_TWO_BANKS=1 GGML_VK_ASYNC_USE_TRANSFER_QUEUE=1` | 17.4 s | 20.3 | same text |
+
+Decode is unchanged at 7.2-7.3 t/s. Compute buffers: 1019 MiB with one bank, 891 + 211 MiB
+with two.
+
+### Why it does not help
+
+Both backend instances run on the same `vk_device`, so they submit to the same queue, and
+`ggml_backend_synchronize` waits on the device fence: waiting for the other bank drains the
+compute that is already queued for this layer. Dropping the wait would not help either, since a
+single queue executes the uploads after the queued compute regardless. Real overlap needs the
+uploads to run on a queue that the device can execute concurrently with compute, and a fence
+that only covers the uploads.
+
+### The trap found on the way
+
+Before the buffer type clone the two banks shared one compute buffer, which produced garbage
+output while looking 2-3x faster (45.9 t/s). Any two-bank work needs the separate buffer and a
+text comparison against the one-bank run before trusting a timing.
+
 ## Environment variables
 
 | Variable | Type | Effect |

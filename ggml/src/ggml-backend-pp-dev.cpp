@@ -1,6 +1,7 @@
 #include "ggml-backend-pp-dev.h"
 
 #include <cstdlib>
+#include <cstring>
 
 // batch size of an op, used to tell prefill-sized work apart from decode-sized work:
 // attention and norms scale with the number of rows, mul_mat with its second dimension
@@ -45,6 +46,38 @@ bool ggml_backend_pp_dev_force_rms_norm(ggml_backend_t backend, const struct ggm
         return false;
     }
     return ggml_backend_supports_op(backend, tensor);
+}
+
+int ggml_backend_pp_dev_tensor_layer(const char * name) {
+    if (name == nullptr) {
+        return -1;
+    }
+
+    if (strncmp(name, "blk.", 4) == 0) {
+        return (int) strtol(name + 4, nullptr, 10);
+    }
+
+    // ops named by the graph callback carry the layer as a "-<n>" suffix
+    const char * dash = strrchr(name, '-');
+    if (dash == nullptr || dash[1] == '\0') {
+        return -1;
+    }
+
+    char * end = nullptr;
+    const long layer = strtol(dash + 1, &end, 10);
+    if (end == nullptr || *end != '\0') {
+        return -1;
+    }
+
+    return (int) layer;
+}
+
+// two banks give the pp backend one compute buffer per layer parity, so the weights of the next
+// layer can be uploaded before this one is done. off by default: both banks submit to the same
+// device queue, so a wait on one drains the other and the upload does not overlap with anything
+bool ggml_backend_pp_dev_two_banks() {
+    static const bool two_banks = getenv("GGML_PP_TWO_BANKS") != nullptr;
+    return two_banks;
 }
 
 // ops that read weights: for prefill-sized batches the weights are copied into the compute buffer

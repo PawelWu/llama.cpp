@@ -1236,6 +1236,7 @@ static bool ggml_is_view_op(enum ggml_op op) {
 
 struct ggml_backend_sched_split {
     int backend_id;
+    int pp_layer; // fork(pp-dev): layer this split belongs to, -1 if unknown
     int i_start;
     int i_end;
     struct ggml_tensor ** inputs;
@@ -1260,6 +1261,7 @@ struct ggml_backend_sched {
     int                 * hv_tensor_backend_ids;   // [hash_set.size]
     struct ggml_tensor ** hv_tensor_copies;        // [hash_set.size][n_backends][n_copies]
     bool                * hv_tensor_requires_copy; // [hash_set.size] decides if input needs to be copied to each split
+    uint8_t             * pp_prefetched; // fork(pp-dev): [hash_set.size][n_backends], weight already uploaded into that bank
 
     int * node_backend_ids; // [graph_size]
     int * leaf_backend_ids; // [graph_size]
@@ -1300,6 +1302,8 @@ struct ggml_backend_sched {
 
     bool op_offload;
     int offload_backend_id; // fork(pp-dev): backend chosen through ggml_backend_sched_set_offload_backend, -1 = disabled
+    int offload_backend_id_b; // fork(pp-dev): second compute bank on the same device, -1 if there is none
+    int pp_prefetch_layer; // fork(pp-dev): last layer whose weights were uploaded ahead of its compute
     bool pp_dev_disabled; // fork(pp-dev): set after an over-split, keeps pp-dev off for this context
 
     int debug;
@@ -1402,6 +1406,21 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
 #endif
 
 // returns the backend that should be used for the node based on the current locations
+// fork(pp-dev): the compute bank that runs a tensor. with two banks the layer parity picks the
+// bank, so a layer never shares its compute buffer with the layers next to it
+static int pp_dev_bank_id(ggml_backend_sched_t sched, const struct ggml_tensor * tensor) {
+    if (sched->offload_backend_id_b < 0) {
+        return sched->offload_backend_id;
+    }
+
+    const int layer = ggml_backend_pp_dev_tensor_layer(tensor->name);
+    if (layer >= 0 && (layer & 1)) {
+        return sched->offload_backend_id_b;
+    }
+
+    return sched->offload_backend_id;
+}
+
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
@@ -1445,15 +1464,16 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     // fork(pp-dev) begin: forced pp-device placement for prefill ops
     // attention and rms norm have no weight sources, so they follow their data inputs by default.
     // for prefill-sized batches the pp backend runs them instead - the rules live in ggml-backend-pp-dev.cpp
-    if (sched->op_offload && sched->offload_backend_id >= 0
-        && ggml_backend_pp_dev_force_flash_attn(sched->backends[sched->offload_backend_id], tensor)) {
+    const int pp_bank_id = pp_dev_bank_id(sched, tensor);
+    if (sched->op_offload && pp_bank_id >= 0
+        && ggml_backend_pp_dev_force_flash_attn(sched->backends[pp_bank_id], tensor)) {
         SET_CAUSE(tensor, "1.off_fa");
-        return sched->offload_backend_id;
+        return pp_bank_id;
     }
-    if (sched->op_offload && sched->offload_backend_id >= 0
-        && ggml_backend_pp_dev_force_rms_norm(sched->backends[sched->offload_backend_id], tensor)) {
+    if (sched->op_offload && pp_bank_id >= 0
+        && ggml_backend_pp_dev_force_rms_norm(sched->backends[pp_bank_id], tensor)) {
         SET_CAUSE(tensor, "1.off_norm");
-        return sched->offload_backend_id;
+        return pp_bank_id;
     }
     // fork(pp-dev) end
 
@@ -1467,10 +1487,10 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                 // fork(pp-dev) begin
                 // the pp backend runs weight ops of large batches, with the weights copied to it
-                if (sched->op_offload && sched->offload_backend_id >= 0 && sched->offload_backend_id != src_backend_id
-                    && ggml_backend_pp_dev_force_weighted_op(sched->backends[sched->offload_backend_id], tensor)) {
+                if (sched->op_offload && pp_bank_id >= 0 && pp_bank_id != src_backend_id
+                    && ggml_backend_pp_dev_force_weighted_op(sched->backends[pp_bank_id], tensor)) {
                     SET_CAUSE(tensor, "1.off_forced");
-                    return sched->offload_backend_id;
+                    return pp_bank_id;
                 }
                 // fork(pp-dev) end
                 // check if a backend with higher prio wants to offload the op
@@ -1827,6 +1847,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->pp_layer = i < graph->n_nodes ? ggml_backend_pp_dev_tensor_layer(graph->nodes[i]->name) : -1; // fork(pp-dev)
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
         for (; i < graph->n_nodes; i++) {
@@ -1876,6 +1897,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
                 split = &sched->splits[i_split];
                 split->backend_id = node_backend_id;
+                split->pp_layer = ggml_backend_pp_dev_tensor_layer(node->name); // fork(pp-dev)
                 split->i_start = i;
                 split->n_inputs = 0;
                 cur_backend_id = node_backend_id;
@@ -2406,6 +2428,68 @@ static int64_t ggml_sched_slow_us() {
 }
 // fork(instrument) end
 
+// fork(pp-dev) begin: two-bank weight upload pipeline
+// the weights of the next layer go into the other bank while this layer computes. the other bank
+// still holds the layer before this one, so it is idle and its buffer is free: no event wait is
+// needed, and the copies do not queue behind the compute of the current layer
+static void ggml_backend_sched_pp_dev_prefetch(ggml_backend_sched_t sched, int split_id) {
+    if (sched->offload_backend_id_b < 0) {
+        return;
+    }
+
+    const int layer = sched->splits[split_id].pp_layer;
+    if (layer < 0 || layer + 1 <= sched->pp_prefetch_layer) {
+        return;
+    }
+
+    const int next_layer = layer + 1;
+    const int other      = (next_layer & 1) ? sched->offload_backend_id_b : sched->offload_backend_id;
+    if (other == sched->splits[split_id].backend_id) {
+        return;
+    }
+
+    bool any = false;
+    for (int j = split_id + 1; j < sched->n_splits && !any; j++) {
+        any = sched->splits[j].pp_layer == next_layer;
+    }
+    if (!any) {
+        return;
+    }
+
+    sched->pp_prefetch_layer = next_layer;
+
+    ggml_backend_t other_backend = sched->backends[other];
+    ggml_backend_synchronize(other_backend);
+
+    for (int j = split_id + 1; j < sched->n_splits; j++) {
+        struct ggml_backend_sched_split * split = &sched->splits[j];
+        if (split->pp_layer != next_layer || split->backend_id != other) {
+            continue;
+        }
+
+        for (int t = 0; t < split->n_inputs; t++) {
+            struct ggml_tensor * input = split->inputs[t];
+            if (!ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                continue;
+            }
+
+            // same weight, same bank: one upload is enough for all splits that read it
+            if (sched->pp_prefetched[hash_id(input)*sched->n_backends + other]) {
+                continue;
+            }
+
+            struct ggml_tensor * input_cpy = tensor_copy(input, other, sched->cur_copy);
+            if (input_cpy == NULL || input_cpy->buffer == NULL) {
+                continue;
+            }
+
+            ggml_backend_tensor_copy(input, input_cpy);
+            sched->pp_prefetched[hash_id(input)*sched->n_backends + other] = 1;
+        }
+    }
+}
+// fork(pp-dev) end
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2466,6 +2550,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                // fork(pp-dev): the two-bank pipeline already uploaded this weight into this bank
+                if (sched->pp_prefetched[hash_id(input)*sched->n_backends + split_backend_id]) {
+                    continue;
+                }
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
@@ -2520,6 +2608,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
+
+        ggml_backend_sched_pp_dev_prefetch(sched, split_id); // fork(pp-dev)
 
         // fork(instrument) begin
         if (prof) {
@@ -2606,6 +2696,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
     sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+    sched->pp_prefetched = (uint8_t *) calloc(sched->hash_set.size * sched->n_backends, sizeof(sched->pp_prefetched[0])); // fork(pp-dev)
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
@@ -2645,7 +2736,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
-    sched->offload_backend_id = -1; // fork(pp-dev)
+    sched->offload_backend_id   = -1; // fork(pp-dev)
+    sched->offload_backend_id_b = -1; // fork(pp-dev)
+    sched->pp_prefetch_layer    = -1; // fork(pp-dev)
 
     ggml_backend_sched_reset(sched);
 
@@ -2654,7 +2747,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
 // fork(pp-dev) begin
 void ggml_backend_sched_set_offload_backend(ggml_backend_sched_t sched, ggml_backend_t backend) {
-    sched->offload_backend_id = backend ? ggml_backend_sched_backend_id(sched, backend) : -1;
+    sched->offload_backend_id   = backend ? ggml_backend_sched_backend_id(sched, backend) : -1;
+    sched->offload_backend_id_b = -1;
+    sched->pp_prefetch_layer    = -1;
+
+    if (sched->offload_backend_id < 0 || !ggml_backend_pp_dev_two_banks()) {
+        return;
+    }
+
+    // a second backend on the same device has its own compute buffer, which is the second bank
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (i != sched->offload_backend_id && ggml_backend_get_device(sched->backends[i]) == dev) {
+            sched->offload_backend_id_b = i;
+            return;
+        }
+    }
 }
 
 size_t ggml_backend_sched_release_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
@@ -2706,6 +2814,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->hv_tensor_backend_ids);
     free(sched->hv_tensor_copies);
     free(sched->hv_tensor_requires_copy);
+    free(sched->pp_prefetched); // fork(pp-dev)
     free(sched->node_backend_ids);
     free(sched->leaf_backend_ids);
     free(sched->prev_node_backend_ids);
@@ -2724,6 +2833,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
         memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
         memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+        memset(sched->pp_prefetched,         0, sched->hash_set.size * sched->n_backends * sizeof(sched->pp_prefetched[0])); // fork(pp-dev)
         sched->is_reset = true;
     }
     sched->is_alloc = false;
@@ -2771,7 +2881,8 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // fork(pp-dev) begin: set_offload_backend re-arms pp-dev on every ubatch, keep it off once the
     // context has shown that it splits into too many tiny pieces (see the guard below)
     if (sched->pp_dev_disabled) {
-        sched->offload_backend_id = -1;
+        sched->offload_backend_id   = -1;
+        sched->offload_backend_id_b = -1;
     }
     // fork(pp-dev) end
 
@@ -2788,7 +2899,8 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
         int n_offload_splits = 0;
         for (int i = 0; i < sched->n_splits; i++) {
-            if (sched->splits[i].backend_id == sched->offload_backend_id) {
+            if (sched->splits[i].backend_id == sched->offload_backend_id ||
+                sched->splits[i].backend_id == sched->offload_backend_id_b) {
                 n_offload_splits++;
             }
         }

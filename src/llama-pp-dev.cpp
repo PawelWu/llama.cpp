@@ -2,7 +2,10 @@
 
 #include "llama-impl.h"
 
+#include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buffer_type, for the second bank clone
+
 #include <cstdlib>
+#include <map>
 
 // smallest ubatch that is still worth running on the pp backend. the forced offload copies the
 // weights of every offloaded op to the pp backend, which costs the same per ubatch no matter its
@@ -30,6 +33,30 @@ void set_offload_backend(ggml_backend_sched_t sched, const std::vector<ggml_back
 
 bool lazy_buffer_on() {
     return getenv("GGML_PP_LAZY_BUFFER") != nullptr;
+}
+
+bool two_banks() {
+    static const bool two = getenv("GGML_PP_TWO_BANKS") != nullptr;
+    return two;
+}
+
+// a copy of a buffer type with a different address. the scheduler's allocator hands one buffer to
+// all backends that share a buffer type, so the second bank needs its own type struct to get a
+// compute buffer of its own. everything else in the struct is forwarded unchanged
+ggml_backend_buffer_type_t clone_buffer_type(ggml_backend_buffer_type_t base) {
+    static std::map<ggml_backend_buffer_type_t, ggml_backend_buffer_type_t> clones;
+
+    auto it = clones.find(base);
+    if (it != clones.end()) {
+        return it->second;
+    }
+
+    auto * bank = (ggml_backend_buffer_type *) malloc(sizeof(ggml_backend_buffer_type));
+    GGML_ASSERT(bank != nullptr);
+    *bank = *base;
+    clones[base] = bank;
+
+    return bank;
 }
 
 bool lazy_keep_reserve() {

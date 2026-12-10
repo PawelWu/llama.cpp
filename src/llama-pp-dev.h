@@ -26,6 +26,13 @@ size_t release_buffer(ggml_backend_sched_t sched, const std::vector<ggml_backend
 // GGML_PP_LAZY_BUFFER is set: the pp buffer may be released on purpose, so its size is not fixed
 bool lazy_buffer_on();
 
+// buffer type for the second compute bank, see two_banks
+ggml_backend_buffer_type_t clone_buffer_type(ggml_backend_buffer_type_t base);
+
+// two backend instances on the prefill device, one compute buffer each, see the scheduler's
+// two-bank weight upload. off with GGML_PP_ONE_BANK
+bool two_banks();
+
 // GGML_PP_LAZY_KEEP_RESERVE is set: keep the buffer that the reserve planned instead of releasing
 // it there. releasing it makes the first prefill ubatch plan a smaller buffer after other models
 // loaded, which measured slower on a device shared with a draft model

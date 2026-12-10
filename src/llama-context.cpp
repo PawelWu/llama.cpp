@@ -446,6 +446,8 @@ llama_context::llama_context(
         }
     }
 
+    ggml_backend_t pp_bank_b = nullptr; // fork(pp-dev): second prefill backend instance
+
     if (!hparams.vocab_only) {
         // GPU backends
         for (const auto & dev : model.devices) {
@@ -477,14 +479,22 @@ llama_context::llama_context(
         // so it joins the backend list only (an explicitly listed prefill device is already among
         // model.devices and is skipped here)
         if (cparams.pp_backend) {
-            const bool found = std::any_of(model.devices.begin(), model.devices.end(),
-                    [&](const llama_device & dev) { return dev.dev == cparams.pp_backend; });
-            if (!found) {
-                ggml_backend_t backend = ggml_backend_dev_init(cparams.pp_backend, nullptr);
-                if (backend == nullptr) {
-                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(cparams.pp_backend)));
+            // a second instance on the same device gives the prefill device a second compute
+            // buffer, which the scheduler uses to upload a layer while the previous one computes
+            const int n_instances = llama_pp_dev::two_banks() ? 2 : 1;
+            for (int i = 0; i < n_instances; i++) {
+                const bool found = i == 0 && std::any_of(model.devices.begin(), model.devices.end(),
+                        [&](const llama_device & dev) { return dev.dev == cparams.pp_backend; });
+                if (!found) {
+                    ggml_backend_t backend = ggml_backend_dev_init(cparams.pp_backend, nullptr);
+                    if (backend == nullptr) {
+                        throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(cparams.pp_backend)));
+                    }
+                    if (i > 0) {
+                        pp_bank_b = backend;
+                    }
+                    backends.emplace_back(backend);
                 }
-                backends.emplace_back(backend);
             }
         }
         // fork(pp-dev) end
@@ -559,6 +569,13 @@ llama_context::llama_context(
         for (auto & backend : backends) {
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
+
+            // fork(pp-dev) begin: the second bank gets its own buffer type, so the allocator reserves
+            // a buffer of its own for it instead of sharing one with the first bank
+            if (backend.get() == pp_bank_b) {
+                buft = llama_pp_dev::clone_buffer_type(buft);
+            }
+            // fork(pp-dev) end
 
             if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
