@@ -159,6 +159,13 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                 try {
                     buf->device_memory = device->device.allocateMemory({ mem_req.size, *mtype_it, &mem_flags_info });
                     buf->memory_property_flags = mem_props.memoryTypes[*mtype_it].propertyFlags;
+                    // fork(instrument) begin: residency in a small heap is otherwise invisible
+                    const auto & heap = mem_props.memoryHeaps[mem_props.memoryTypes[*mtype_it].heapIndex];
+                    if (heap.size <= ((uint64_t) 1 << 30)) {
+                        GGML_LOG_DEBUG("ggml_vulkan: %s: %.1f MiB in heap %u (type %u, heap %.1f MiB)\n", device->name.c_str(),
+                                mem_req.size / 1048576.0, mem_props.memoryTypes[*mtype_it].heapIndex, *mtype_it, heap.size / 1048576.0);
+                    }
+                    // fork(instrument) end
                     done = true;
                     break;
                 } catch (const vk::SystemError& e) {
@@ -218,8 +225,10 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
 }
 
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+    // fork(alloc) begin: the sync staging buffer is the only reclaimable large buffer. a failed
+    // allocation is often a few MiB short, so free it and retry once before giving up
+    auto alloc = [&]() -> vk_buffer {
     vk_buffer buf;
-    try {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
@@ -247,13 +256,30 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
                                                            vk::MemoryPropertyFlagBits::eDeviceLocal});
             }
         }
+        return buf;
+    };
+
+    try {
+        return alloc();
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+        ggml_vk_pp_dev_log_budget(device, "alloc fail");
+
+        if (ggml_vk_pp_dev_reclaim_staging(device)) {
+            GGML_LOG_WARN("ggml_vulkan: %s: retrying the %.1f MiB allocation without the sync staging buffer\n",
+                    device->name.c_str(), size / 1048576.0);
+            try {
+                return alloc();
+            } catch (const vk::SystemError& e2) {
+                std::cerr << "ggml_vulkan: retry of size " << size << " failed." << std::endl;
+                std::cerr << "ggml_vulkan: " << e2.what() << std::endl;
+            }
+        }
+
         throw e;
     }
-
-    return buf;
+    // fork(alloc) end
 }
 
 void ggml_vk_destroy_buffer(vk_buffer& buf) {
@@ -436,8 +462,28 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
     }
 
     // fork(pp-dev) begin
+    // a sync is a full device stall, so record what it waited for: CPU upload, CPU readback,
+    // memset, or GPU work only
     const int64_t pp_t3 = ggml_time_us();
-    ggml_vk_pp_dev_profile_sync((pp_t1 - pp_t0) + (pp_t3 - pp_t2), pp_t2 - pp_t1);
+    int    pp_kind  = 3;
+    size_t pp_bytes = 0;
+    if (!subctx->out_memcpys.empty()) {
+        pp_kind = 1;
+        for (auto & cpy : subctx->out_memcpys) {
+            pp_bytes += cpy.n;
+        }
+    } else if (!subctx->in_memcpys.empty()) {
+        pp_kind = 0;
+        for (auto & cpy : subctx->in_memcpys) {
+            pp_bytes += cpy.n;
+        }
+    } else if (!subctx->memsets.empty()) {
+        pp_kind = 2;
+        for (auto & mset : subctx->memsets) {
+            pp_bytes += mset.n;
+        }
+    }
+    ggml_vk_pp_dev_profile_sync(pp_kind, pp_bytes, (pp_t1 - pp_t0) + (pp_t3 - pp_t2), pp_t2 - pp_t1);
     // fork(pp-dev) end
 }
 

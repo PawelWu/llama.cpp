@@ -2276,6 +2276,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
 
+    // fork(instrument) begin: weight copy destination, to see if splits can share an arena
+    static const bool log_weight_copy = getenv("GGML_SCHED_WEIGHT_COPY_LOG") != nullptr;
+    if (log_weight_copy) {
+        GGML_LOG_DEBUG("weight copy: split %d on %s, %s -> off %zu size %zu\n",
+                (int) (split - sched->splits), ggml_backend_name(split_backend), input->name,
+                (size_t) (intptr_t) input_cpy->data, ggml_nbytes(input));
+    }
+    // fork(instrument) end
+
     // read before the previous split, wait for the copy only
     if (split == &sched->splits[sched->prefetch_split]) {
         for (int i = 0; i < sched->n_prefetched; i++) {

@@ -17886,15 +17886,19 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(gg
     vk_device device = ggml_vk_get_device(ctx->device);
 
     // integrated GPUs get a real host-visible vk_buffer on themselves, so weights in it are
-    // device-owned and read in place (UMA: same physical RAM). discrete GPUs keep the global
-    // pinned-memory type: a host buffer there cannot be read in place (BAR window too small)
+    // device-owned and read in place (UMA: same physical RAM).
     // fork(pp-dev) begin
     if (device->uma) {
         return &device->host_buffer_type;
     }
     // fork(pp-dev) end
 
-    return ggml_backend_vk_host_buffer_type();
+    // fork(alloc) begin: no host buffer type on a discrete GPU
+    // the global pinned type is a host-visible vk_buffer on the first device, which the CPU reads
+    // through the BAR window at about 70 MB/s. weights put there stall every layer that runs on
+    // the CPU, so leave them in pageable CPU memory instead
+    return nullptr;
+    // fork(alloc) end
 }
 
 static enum ggml_backend_dev_type ggml_backend_vk_device_get_type(ggml_backend_dev_t dev) {

@@ -71,8 +71,9 @@ void ggml_vk_pp_dev_log_mem(const char * what, size_t size, vk::MemoryPropertyFl
 void ggml_vk_pp_dev_log_mem_types(const vk::PhysicalDevice & pd);
 void ggml_vk_pp_dev_log_budget(const vk_device & dev, const char * what);
 void ggml_vk_pp_dev_vram_test(vk_device & dev);
-void ggml_vk_pp_dev_profile_sync(int64_t memcpy_us, int64_t wait_us);
+void ggml_vk_pp_dev_profile_sync(int kind, size_t bytes, int64_t memcpy_us, int64_t wait_us);
 void ggml_vk_pp_dev_profile_copy(const vk_device & dst, size_t bytes, bool host_stage, int64_t us);
+bool ggml_vk_pp_dev_reclaim_staging(vk_device & dev);
 // fork(pp-dev) end
 void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset, uint32_t c, size_t size);
 void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t size);

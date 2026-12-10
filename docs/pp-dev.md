@@ -32,6 +32,24 @@ Note the deliberate difference between the two gates: `GGML_PP_NO_NORM`, `GGML_P
 and `GGML_TRACE_REALLOC` only check that the name is set, the others parse their value. In `cmd.exe`, `set VAR=` removes the variable rather than making it empty, so use
 an explicit value when you want "off".
 
+## What the copy profile prints
+
+`GGML_VK_PP_DEV_PROFILE=1` prints a `pp-dev copy:` line only for a window that contained at least one
+cross-device copy. The blocking syncs counted in that line also happen with no pp-dev and no copy at
+all (input uploads, logits readback), so a window without a copy reports nothing instead of
+`0 xdev copies`.
+
+The device heap lines (`copy dst heap N used ...`) are printed with those copy windows. The
+`over budget` warning fires once per new high-water usage, not once per ubatch: the driver usage
+covers the whole process, including its own allocations, so it can stay over budget for a long time
+and one line per prefill ubatch buries the log. The state is only updated when the driver returns a
+budget for the heap, because some queries report zero, and a buffer that is resized keeps warning as
+long as the usage grows.
+
+When a device allocation fails, the Vulkan backend frees the sync staging buffer (the only large
+buffer that is rebuilt on demand), logs the heap budgets and retries the allocation once. If the
+retry fails too, the error is unchanged.
+
 ## Where to read more
 
 - [multi-GPU guide](multi-gpu.md) for the split modes and `-ts` / `--tensor-split` that this feature builds on.

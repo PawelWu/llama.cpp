@@ -3,6 +3,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 // host-stage decision for the MULTI_DEVICE path of ggml_vk_buffer_copy: whether the mapped host
@@ -68,13 +69,23 @@ void ggml_vk_pp_dev_log_mem_types(const vk::PhysicalDevice & pd) {
 
 // a discrete heap that is full spills to system memory over PCIe, which costs about two orders
 // of magnitude in bandwidth. VK_EXT_memory_budget is a plain physical device query, no need to
-// enable it at device creation. budget is 0 when the driver does not implement it
+// enable it at device creation. budget is 0 when the driver does not implement it.
+//
+// the usage is the whole process, which includes driver allocations, so a heap can sit over its
+// budget without any ggml allocation going there. warn on the first over-budget query and on each
+// later growth, not on every query: this runs per prefill ubatch and the usage stays flat for a long
+// time, so one line per ubatch buries the rest of the log
 void ggml_vk_pp_dev_log_budget(const vk_device & dev, const char * what) {
     vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget;
     vk::PhysicalDeviceMemoryProperties2         mp;
     mp.pNext = &budget;
 
     dev->physical_device.getMemoryProperties2(&mp);
+
+    // per device: heap indices mean different heaps on different devices. the driver returns a
+    // zero budget for a heap on some queries, so the state changes only while the budget is known
+    static vk::DeviceSize warned_usage[8][32] = {};
+    vk::DeviceSize * device_warned = dev->idx < 8 ? warned_usage[dev->idx] : warned_usage[0];
 
     for (uint32_t i = 0; i < mp.memoryProperties.memoryHeapCount; i++) {
         const auto & h = mp.memoryProperties.memoryHeaps[i];
@@ -85,11 +96,32 @@ void ggml_vk_pp_dev_log_budget(const vk_device & dev, const char * what) {
         const vk::DeviceSize usage_sz  = i < budget.heapUsage.size()  ? budget.heapUsage[i]  : 0;
         GGML_LOG_INFO("pp-dev mem: %s %s heap %u used %.1f / %.1f MiB (%.0f%%)\n", dev->name.c_str(), what, i,
                 usage_sz / 1048576.0, h.size / 1048576.0, h.size ? 100.0 * usage_sz / h.size : 0.0);
-        if (budget_sz != 0 && usage_sz > budget_sz) {
+
+        if (budget_sz == 0) {
+            continue;
+        }
+        if (usage_sz > budget_sz && usage_sz > device_warned[i]) {
             GGML_LOG_WARN("pp-dev mem: %s %s heap %u over budget (%.1f > %.1f MiB), driver spills to system memory\n",
                     dev->name.c_str(), what, i, usage_sz / 1048576.0, budget_sz / 1048576.0);
+            device_warned[i] = usage_sz;
+        } else if (usage_sz <= budget_sz) {
+            device_warned[i] = 0;
         }
     }
+}
+
+// the sync staging buffer is the only large buffer kept for transfers alone, and it is rebuilt
+// on demand. free it when an allocation fails so the memory can go to the buffer instead
+bool ggml_vk_pp_dev_reclaim_staging(vk_device & dev) {
+    if (dev->sync_staging == nullptr) {
+        return false;
+    }
+
+    const size_t freed = dev->sync_staging->size;
+    ggml_vk_destroy_buffer(dev->sync_staging);
+    GGML_LOG_WARN("ggml_vulkan: %s: freed %.1f MiB sync staging buffer to make room\n",
+            dev->name.c_str(), freed / 1048576.0);
+    return true;
 }
 
 // measures host-to-device write speed with and without extra device memory pressure, so an
@@ -145,6 +177,8 @@ void ggml_vk_pp_dev_vram_test(vk_device & dev) {
     ggml_vk_destroy_buffer(buf);
 }
 
+// sync kinds, one per blocking submit: what the sync waits for decides the fix
+// 0 upload (CPU writes staging), 1 readback (CPU reads after the wait), 2 memset, 3 GPU only (copy or barrier)
 static struct {
     int64_t  memcpy_us = 0;
     int64_t  wait_us   = 0;
@@ -152,6 +186,8 @@ static struct {
     uint64_t n_copy    = 0;
     uint64_t n_staged  = 0;
     uint64_t n_sync    = 0;
+    uint64_t n_kind[4] = {};
+    uint64_t b_kind[4] = {};
     int64_t  t_last_us = 0;
     vk_device dst;
 } pp_prof;
@@ -176,14 +212,24 @@ static void pp_dev_profile_dump() {
         return;
     }
 
-    const int64_t total_us = pp_prof.memcpy_us + pp_prof.wait_us;
-    GGML_LOG_INFO("pp-dev copy: %" PRIu64 " xdev copies (%" PRIu64 " staged) %.1f MiB, %" PRIu64 " syncs, memcpy %.1f ms, wait %.1f ms, %.0f MB/s\n",
-            pp_prof.n_copy, pp_prof.n_staged, pp_prof.bytes / 1048576.0, pp_prof.n_sync,
-            pp_prof.memcpy_us / 1000.0, pp_prof.wait_us / 1000.0,
-            total_us > 0 ? (double) pp_prof.bytes / total_us : 0.0);
+    // the blocking syncs counted below also run when nothing is copied between devices, so a window
+    // without a single cross-device copy is not a pp-dev window: report nothing
+    if (pp_prof.n_copy > 0) {
+        const int64_t total_us = pp_prof.memcpy_us + pp_prof.wait_us;
+        GGML_LOG_INFO("pp-dev copy: %" PRIu64 " xdev copies (%" PRIu64 " staged) %.1f MiB, %" PRIu64 " syncs, memcpy %.1f ms, wait %.1f ms, %.0f MB/s\n",
+                pp_prof.n_copy, pp_prof.n_staged, pp_prof.bytes / 1048576.0, pp_prof.n_sync,
+                pp_prof.memcpy_us / 1000.0, pp_prof.wait_us / 1000.0,
+                total_us > 0 ? (double) pp_prof.bytes / total_us : 0.0);
 
-    if (pp_prof.dst) {
-        ggml_vk_pp_dev_log_budget(pp_prof.dst, "copy dst");
+        if (pp_prof.dst) {
+            ggml_vk_pp_dev_log_budget(pp_prof.dst, "copy dst");
+        }
+    }
+
+    if (pp_prof.n_sync > 0) {
+        GGML_LOG_INFO("pp-dev sync: %" PRIu64 " syncs, up %" PRIu64 " (%.1f MiB), down %" PRIu64 " (%.1f MiB), memset %" PRIu64 ", gpu %" PRIu64 "\n",
+                pp_prof.n_sync, pp_prof.n_kind[0], pp_prof.b_kind[0] / 1048576.0,
+                pp_prof.n_kind[1], pp_prof.b_kind[1] / 1048576.0, pp_prof.n_kind[2], pp_prof.n_kind[3]);
     }
 
     pp_prof.memcpy_us = 0;
@@ -192,10 +238,12 @@ static void pp_dev_profile_dump() {
     pp_prof.n_copy    = 0;
     pp_prof.n_staged  = 0;
     pp_prof.n_sync    = 0;
+    memset(pp_prof.n_kind, 0, sizeof(pp_prof.n_kind));
+    memset(pp_prof.b_kind, 0, sizeof(pp_prof.b_kind));
     pp_prof.t_last_us = now;
 }
 
-void ggml_vk_pp_dev_profile_sync(int64_t memcpy_us, int64_t wait_us) {
+void ggml_vk_pp_dev_profile_sync(int kind, size_t bytes, int64_t memcpy_us, int64_t wait_us) {
     if (!pp_dev_profile_on()) {
         return;
     }
@@ -203,6 +251,10 @@ void ggml_vk_pp_dev_profile_sync(int64_t memcpy_us, int64_t wait_us) {
     pp_prof.memcpy_us += memcpy_us;
     pp_prof.wait_us   += wait_us;
     pp_prof.n_sync++;
+    if (kind >= 0 && kind < 4) {
+        pp_prof.n_kind[kind]++;
+        pp_prof.b_kind[kind] += bytes;
+    }
     pp_dev_profile_dump();
 }
 
