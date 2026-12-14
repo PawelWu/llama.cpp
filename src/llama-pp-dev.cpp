@@ -28,6 +28,45 @@ void set_offload_backend(ggml_backend_sched_t sched, const std::vector<ggml_back
     LLAMA_LOG_WARN("%s: %s is not used by this context, ignoring\n", __func__, ggml_backend_dev_name(pp_backend));
 }
 
+void add_reserved_scratch(const struct ggml_cgraph * gf, const std::vector<ggml_backend_t> & backends,
+    std::vector<size_t> & sizes) {
+    if (!gf) {
+        return;
+    }
+    const char * env = getenv("GGML_VK_SCRATCH_ESTIMATE");
+    if (env != nullptr && env[0] == '0') {
+        return;
+    }
+
+    typedef void (* estimate_scratch_t)(ggml_backend_t, const struct ggml_cgraph *, size_t *);
+
+    for (size_t i = 0; i < backends.size() && i < sizes.size(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[i]);
+        if (!dev) {
+            continue;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (!reg) {
+            continue;
+        }
+        auto * fn = (estimate_scratch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_estimate_scratch");
+        if (!fn) {
+            continue;
+        }
+
+        size_t est[2] = {0, 0};
+        fn(backends[i], gf, est);
+        const size_t total = est[0] + est[1];
+        if (total == 0) {
+            continue;
+        }
+
+        sizes[i] += total;
+        LLAMA_LOG_INFO("%s: %s private scratch estimate = %.2f MiB (x %.2f MiB, y %.2f MiB)\n", __func__,
+            ggml_backend_dev_name(dev), total / 1024.0 / 1024.0, est[0] / 1024.0 / 1024.0, est[1] / 1024.0 / 1024.0);
+    }
+}
+
 bool lazy_buffer_on() {
     return getenv("GGML_PP_LAZY_BUFFER") != nullptr;
 }

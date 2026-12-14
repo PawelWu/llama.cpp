@@ -14585,6 +14585,79 @@ void ggml_vk_leaky_relu(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_LEAKY_RELU, std::move(p));
 }
 
+// fork(alloc) begin: size the private scratch buffers of a graph without building it
+// the scheduler sizes only its own compute buffers, so the fit cannot see these. the formulas are the
+// ones ggml_vk_mul_mat_q_f16 and ggml_vk_mul_mat_id_q_f16 use to grow prealloc_x and prealloc_y
+static void ggml_vk_estimate_mul_mat(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        const ggml_tensor * dst, bool mul_mat_id, size_t & est_x, size_t & est_y) {
+    vk_device device = ctx->device;
+
+    const bool x_non_contig = (device->coopmat2 && src0->type == GGML_TYPE_F32) || !ggml_vk_dim01_contiguous(src0);
+    const ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+    const bool is_coopmat = device->coopmat_support || device->coopmat2;
+    const bool can_quantize_y = (device->integer_dot_product || device->coopmat_int_support) &&
+        src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+        (src1->ne[1] * src1->ne[0]) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+    const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+
+    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type, ggml_prec_get_acc(dst),
+                                                           mul_mat_id, can_quantize_y, prefer_f16_b);
+    const bool quantize_y = y_kernel_type == GGML_TYPE_Q8_1;
+
+    const std::vector<vk_matmul_pipeline_pair> * mmp_map =
+        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, src0->type, y_kernel_type, ggml_prec_get_acc(dst), mul_mat_id);
+
+    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+    if (qx_needs_dequant) {
+        est_x = std::max(est_x, (size_t) (sizeof(ggml_fp16_t) * ggml_nelements(src0)));
+    }
+
+    // y is staged when the kernel type differs, when src1 is not row-contiguous, or for MUL_MAT_ID
+    // (which pads K on coopmat2). the padded row width is rounded up to a power of two that is at
+    // least the 32 wide workgroup denominator used by the matmul shaders
+    const bool y_reformat = quantize_y || mul_mat_id || !ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type;
+    if (y_reformat) {
+        const uint64_t padded_n = ROUNDUP_POW2((uint64_t) src1->ne[1], 32);
+        const uint64_t y_ne = padded_n * (uint64_t) src1->ne[0] * (uint64_t) src1->ne[2] * (uint64_t) src1->ne[3];
+        const uint64_t y_sz = quantize_y ?
+            ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1) :
+            sizeof(ggml_fp16_t) * y_ne;
+        est_y = std::max(est_y, (size_t) y_sz);
+    }
+}
+
+void ggml_backend_vk_estimate_scratch(ggml_backend_t backend, const struct ggml_cgraph * gf, size_t * out_sizes) {
+    out_sizes[0] = 0;
+    out_sizes[1] = 0;
+
+    if (backend == nullptr || gf == nullptr) {
+        return;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    if (ctx == nullptr || ctx->device == nullptr) {
+        return;
+    }
+
+    size_t est_x = 0;
+    size_t est_y = 0;
+
+    for (int i = 0; i < gf->n_nodes; i++) {
+        const ggml_tensor * node = gf->nodes[i];
+        if (node->src[0] == nullptr || node->src[1] == nullptr) {
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT) {
+            ggml_vk_estimate_mul_mat(ctx, node->src[0], node->src[1], node, false, est_x, est_y);
+        } else if (node->op == GGML_OP_MUL_MAT_ID) {
+            ggml_vk_estimate_mul_mat(ctx, node->src[0], node->src[1], node, true, est_x, est_y);
+        }
+    }
+
+    out_sizes[0] = est_x;
+    out_sizes[1] = est_y;
+}
+// fork(alloc) end
+
 void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx) {
 #if defined(GGML_VULKAN_RUN_TESTS)
     const std::vector<size_t> vals {
@@ -19083,6 +19156,11 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
     }
+    // fork(alloc) begin
+    if (strcmp(name, "ggml_backend_vk_estimate_scratch") == 0) {
+        return (void *) ggml_backend_vk_estimate_scratch;
+    }
+    // fork(alloc) end
     return nullptr;
 }
 

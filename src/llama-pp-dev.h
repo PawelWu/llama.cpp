@@ -23,6 +23,12 @@ void set_offload_backend(ggml_backend_sched_t sched, const std::vector<ggml_back
 size_t release_buffer(ggml_backend_sched_t sched, const std::vector<ggml_backend_t> & backends,
     ggml_backend_dev_t pp_backend, uint32_t n_tokens, bool force);
 
+// a backend may own private scratch buffers that the scheduler does not size (the Vulkan prealloc
+// buffers). add their estimate for `gf` to `sizes`, the per-backend numbers the memory fit uses in
+// no-alloc mode. GGML_VK_SCRATCH_ESTIMATE=0 turns it off
+void add_reserved_scratch(const struct ggml_cgraph * gf, const std::vector<ggml_backend_t> & backends,
+    std::vector<size_t> & sizes);
+
 // GGML_PP_LAZY_BUFFER is set: the pp buffer may be released on purpose, so its size is not fixed
 bool lazy_buffer_on();
 

@@ -87,17 +87,46 @@ Note that fit accounting does not create memory. Reserving ~965 MiB for scratch 
 preset from 23 to roughly 13-15 GPU layers. Prefill performance has to come from pp-dev or
 a larger card.
 
-## Fix options
+## Fix (implemented)
 
-1. Size the scratch during reserve (real fix). `llama_context::graph_reserve` builds the
-   ggml graph and calls `ggml_backend_dev_graph_preprocess(dev, gf)` for every backend,
-   also during reserve. A Vulkan implementation can compute the prealloc sizes there and
-   allocate the buffers at reserve. The fit then needs to count them: either report the
-   scratch as a per-device component of the memory breakdown, or use the free-memory delta
-   around context creation. The sizing pass lives in upstream-owned `ggml-vulkan.cpp` and
-   must be bracketed (`fork(instrument)`); reusing `ggml_vk_build_graph` without submitting
-   is the fragile part.
-2. Measured margin stopgap. Emit the measured scratch need (already visible with
+The fit now counts the scratch. `llama_context::sched_reserve` fills `backend_buf_exp_size`
+through `ggml_backend_sched_reserve_size`, and `llama_context::memory_breakdown` reports that
+same array as the `compute` column when the model has no allocated weights, which is exactly
+the mode fit measures in. A fork hook adds the backend's private scratch to that array.
+
+- `ggml_backend_vk_estimate_scratch(backend, gf, out)` walks a graph and sizes `prealloc_x`
+  and `prealloc_y` with the same decisions the matmul handlers use: the B type comes from
+  `ggml_vk_mul_mat_b_type`, the need to dequantize A from a missing entry in
+  `pipeline_matmul` (or a non-contiguous `src0`), and then the size is the element count times
+  two bytes. Nothing is allocated and no command buffer is touched, so it is safe to call
+  outside graph building. It is reached through `ggml_backend_reg_get_proc_address`, so the
+  llama library does not link against the Vulkan backend.
+- `llama_pp_dev::add_reserved_scratch` calls it for every backend of the context and adds the
+  result to `backend_buf_exp_size`. `GGML_VK_SCRATCH_ESTIMATE=0` turns it off.
+
+Measured (`llama-fit-params -v`, `-dev Vulkan0`, 2048-token reserve):
+
+| model | estimate | actual from the run |
+| --- | --- | --- |
+| Qwen3.8-Flash TQ3_0 + PLE | x 800.00 MiB, y 320.00 MiB | `prealloc_size_x` 800 MiB (838860800), `prealloc_size_y` 160 MiB at 14.6k tokens |
+| gemma-4-E4B Q2_K_XL | x 0.00 MiB, y 10.00 MiB | no dequant needed, Q2_K has a matmul pipeline |
+
+`x` matches the observed value exactly. `y` is rounded up to a power of two that is at least
+32, so it is up to 2x the real size; that direction is the safe one. `prealloc_split_k`
+(2.5 MiB) and `prealloc_add_rms_partials` are not estimated, and neither is the `prealloc_x`
+use in the flash-attention KV dequant and the conv transpose paths; both were below the
+matmul term in every run measured here.
+
+Effect on the preset with `-fit-target 250MB`: fit placed 4 layers before, 0 layers with the
+estimate. Fit accounting does not create memory, so the layers it stops placing were the ones
+that did not fit in the first place.
+
+## Fix options considered
+
+1. Size the scratch during reserve by building the graph without submitting. Rejected: the
+   no-alloc path that fit uses has no valid tensor data, and a fake buffer mode would have to
+   touch every op handler.
+2. Measured margin stopgap. Emit the measured scratch need (visible with
    `GGML_VK_MEMORY_LOGGER=1`) and subtract a user-supplied margin in fit. Cheap, safe, but
    manual and only as good as the last run's number.
 
@@ -146,3 +175,22 @@ not the difference. Two candidates remain, neither verified:
 A repeat needs `GGML_VK_MEMORY_LOGGER=1` and a page-cache check (`Task Manager` memory, or
 reading the file first) to tell the two apart. Until then, treat the resident preset as
 unusable and run Vulkan0 as the pp-dev prefill device.
+
+## Dec 11: the 13 layer placement does not reproduce
+
+Same model and flags, `-ngl 13 --load-mode none`: the load fails before prefill.
+
+    pp-dev mem: Vulkan0 alloc fail heap 0 used 5739.5 / 5920.0 MiB (97%)
+    failed to allocate Vulkan0 buffer of size 908192512
+
+A placed layer costs ~561 MiB, not the ~153 MiB that the 1986 MiB / 13 layer line implies. The
+only tensor with lazy read is `per_layer_token_embd.weight` (`lazy read enabled` appears once in
+the log). Fit accounting agrees: 7517 MiB of weights for 13 layers.
+
+Fit at a 1300MB target now places 0 layers (3342 MiB used, 1807 MiB free with
+`GGML_VK_SCRATCH_ESTIMATE=0`; 4462 MiB used with the estimate on), not 13. A fitted run with
+`--load-mode mmap` placed 1 layer and did not finish a 353-token prompt in 7 minutes.
+
+So Vulkan0 alone holds only a few of the 49 layers on this card, and 13 layers was never what
+made the preset usable. Bats: `prompts_perf/run_tq3_vulkan0.bat` (fit, mmap),
+`prompts_perf/v0_mmap/ngl13_none.log` (forced 13 layers).

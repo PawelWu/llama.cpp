@@ -924,6 +924,14 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+
+        // fork(alloc) begin
+        // the backend grows private scratch buffers while it builds the prefill graph, and the
+        // scheduler sizes only its own compute buffers, so the fit would place layers that do not fit
+        if (model.no_alloc()) {
+            llama_pp_dev::add_reserved_scratch(gf, backend_ptrs, backend_buf_exp_size);
+        }
+        // fork(alloc) end
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
