@@ -72,6 +72,7 @@ static const std::vector<quant_option> QUANT_OPTIONS = {
     { "TQP6",     LLAMA_FTYPE_MOSTLY_TQP6,     " 3.125 bpw pair trellis",           },
     { "TQP7",     LLAMA_FTYPE_MOSTLY_TQP7,     " 3.625 bpw pair trellis",           },
     // fork(trellis) end
+    { "PTQ1_0",   LLAMA_FTYPE_MOSTLY_PTQ1_0,   " 1.75 bpw ternarization (group 128)", },
     { "Q2_K",     LLAMA_FTYPE_MOSTLY_Q2_K,     " 2.96G, +3.5199 ppl @ Llama-3-8B",  },
     { "Q2_K_S",   LLAMA_FTYPE_MOSTLY_Q2_K_S,   " 2.96G, +3.1836 ppl @ Llama-3-8B",  },
     { "IQ3_XXS",  LLAMA_FTYPE_MOSTLY_IQ3_XXS,  " 3.06 bpw quantization",            },
