@@ -33,6 +33,17 @@
 // fork(instrument) begin
 // GGML_SCHED_SPLIT_PROFILE=1 attributes the per-ubatch time of the scheduler split loop:
 // device drains, event waits, blocking copies and submits. opt-in, one scheduler thread
+// fork(pp-dev) begin: PoC event-based split sync. allocate one event per backend in sequential
+// mode too, so split boundaries use timeline semaphore waits instead of a full device drain
+static bool ggml_sched_event_sync_on() {
+    static const bool on = []() {
+        const char * env = getenv("GGML_SCHED_EVENT_SYNC");
+        return env != NULL && atoi(env) != 0;
+    }();
+    return on;
+}
+// fork(pp-dev) end
+
 static bool ggml_sched_split_profile_on() {
     static const bool on = getenv("GGML_SCHED_SPLIT_PROFILE") != NULL;
     return on;
@@ -1285,6 +1296,7 @@ struct ggml_backend_sched {
     // pipeline parallelism support
     int n_copies;
     int cur_copy;
+    bool event_recorded[GGML_SCHED_MAX_BACKENDS]; // fork(pp-dev): event has a submission in the current graph
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
     struct ggml_tensor ** graph_inputs;
@@ -2407,12 +2419,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
-        ggml_backend_synchronize(input_backend);
+        // fork(pp-dev) begin: PoC event-based split sync. wait on the source event recorded at the end
+        // of its last split instead of a full drain; fall back to synchronize when no event was recorded
+        const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
+        if (sched->events[input_backend_id][sched->cur_copy] != NULL && sched->event_recorded[input_backend_id]) {
+            ggml_backend_event_synchronize(sched->events[input_backend_id][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(input_backend);
+        }
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
             ggml_backend_synchronize(split_backend);
         }
+        // fork(pp-dev) end
         ggml_backend_tensor_copy(input, input_cpy);
     }
     return false;
@@ -2502,6 +2522,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     // fork(instrument) begin
     const bool prof = ggml_sched_split_profile_on();
+    // fork(pp-dev) begin: PoC sequential event sync, no backend has submitted in this graph yet
+    memset(sched->event_recorded, 0, sizeof(sched->event_recorded));
+    // fork(pp-dev) end
     int64_t prof_sync_us   = 0;
     int64_t prof_copy_us   = 0;
     int64_t prof_submit_us = 0;
@@ -2605,6 +2628,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+            sched->event_recorded[split_backend_id] = true;
         }
 
         // fork(instrument) begin
@@ -2777,6 +2801,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
         }
+        // fork(pp-dev) begin: PoC sequential event sync
+        if (sched->n_copies == 1 && ggml_sched_event_sync_on()) {
+            sched->events[b][0] = ggml_backend_event_new(backends[b]->device);
+        }
+        // fork(pp-dev) end
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);

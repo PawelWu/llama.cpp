@@ -16519,9 +16519,25 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *)src->buffer->context;
 
         // Async copy only works within the same device
+        // fork(pp-dev) begin: PoC cross-device copy of static host-cached weights. the mapped host
+        // pointer is readable by the CPU at once, so the source device does not need a wait
         if (src_buf_ctx->dev_buffer->device != dst_buf->device) {
+            static const bool xdev_host_weight = []() {
+                const char * env = getenv("GGML_VK_XDEV_HOST_WEIGHT");
+                return env != NULL && atoi(env) != 0;
+            }();
+            const vk_buffer src_buf = src_buf_ctx->dev_buffer;
+            const bool src_cached = (src_buf->memory_property_flags & (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached)) ==
+                                    (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached);
+            const bool src_weight = ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+            if (xdev_host_weight && src_cached && src_weight && src_buf->ptr != nullptr) {
+                ggml_vk_buffer_write(dst_buf, vk_tensor_offset(dst) + dst->view_offs,
+                                     (const uint8_t *) src_buf->ptr + vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
+                return true;
+            }
             return false;
         }
+        // fork(pp-dev) end
 
         vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
 
@@ -18413,6 +18429,18 @@ static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_ev
 
     // Grab the next event and record it, create one if necessary
     if (vkev->events_free.empty()) {
+        // fork(pp-dev) begin: PoC sequential event sync never drains the event between splits,
+        // reclaim the submitted events when the pool is full so they do not pile up per graph
+        if (vkev->events_submitted.size() >= 64) {
+            vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, vkev->tl_semaphore.s, vkev->tl_semaphore.value};
+            VK_CHECK(ctx->device->device.waitSemaphores(swi, UINT64_MAX), "event_record reclaim", ctx->device);
+            for (auto & ev : vkev->events_submitted) {
+                ctx->device->device.resetEvent(ev);
+            }
+            vkev->events_free.insert(vkev->events_free.end(), vkev->events_submitted.begin(), vkev->events_submitted.end());
+            vkev->events_submitted.clear();
+        }
+        // fork(pp-dev) end
         vkev->event = ctx->device->device.createEvent({});
     } else {
         vkev->event = vkev->events_free.back();
