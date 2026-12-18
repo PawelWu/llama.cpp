@@ -852,6 +852,10 @@ void ggml_vk_buffer_copy(vk_buffer& dst, size_t dst_offset, vk_buffer& src, size
         ggml_vk_submit_sync(src->device, subctx);
     } else {
         VK_LOG_DEBUG("ggml_vk_buffer_copy(MULTI_DEVICE, " << size << ")");
+        // Keep the shared staging buffer valid until the destination consumes it.
+        // Lock both devices together for copies in opposite directions.
+        std::scoped_lock guard(src->device->mutex, dst->device->mutex);
+        ggml_vk_ensure_sync_staging_buffer(src->device, size);
 
         // fork(pp-dev) begin: read mapped source directly when it is uncached host memory
         // only cached host memory may be read by the CPU - see ggml_vk_pp_dev_host_stage
