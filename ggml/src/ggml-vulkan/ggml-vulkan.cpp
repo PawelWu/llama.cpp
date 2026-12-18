@@ -16531,6 +16531,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
                                     (vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCached);
             const bool src_weight = ggml_backend_buffer_get_usage(src->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
             if (xdev_host_weight && src_cached && src_weight && src_buf->ptr != nullptr) {
+                // the write uses the transfer queue, so drain the dst compute queue first
+                ggml_vk_synchronize(ctx);
                 ggml_vk_buffer_write(dst_buf, vk_tensor_offset(dst) + dst->view_offs,
                                      (const uint8_t *) src_buf->ptr + vk_tensor_offset(src) + src->view_offs, ggml_nbytes(src));
                 return true;

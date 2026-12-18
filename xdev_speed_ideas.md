@@ -245,3 +245,86 @@ buffer and failed. The scheduler retried without pipeline parallelism.
 Verdict: n_copies triples the activation/input buffer far past VRAM. The PoC code
 is removed. Full idea 6 needs a custom two-slot activation scheme that does not
 multiply every split input by three. Step 5 is closed for this hardware.
+
+### Split-on investigation (Coder, 4821-token prompt)
+
+With `-dev Vulkan1,Vulkan0 -ts 95,5 --pp-dev-resident`, weights load into the
+Vulkan1 device buffer (26.3 GB), so pp-dev copies stage through Vulkan1 GPU.
+Adding `-ot ".*=CPU"` moves non-resident weights to cached `Vulkan1_Host` and
+uses the direct host copy path.
+
+| run | order / ts | OT | PP t/s | TG t/s | note |
+|---|---|---|---:|---:|---|
+| ts95 current | Vulkan1,Vulkan0 / 95,5 | - | 77.62 | 5.10 | N=256 |
+| ts95 host | Vulkan1,Vulkan0 / 95,5 | `.*=CPU` | 89.33 | 6.66 | N=64 |
+| ts95 host no FA | same + `GGML_PP_NO_FA=1` | `.*=CPU` | 89.98 | 6.70 | no gain |
+| ts90 host | Vulkan1,Vulkan0 / 90,10 | `.*=CPU` | 96.06 | 5.69 | 3 resident layers |
+| ts90 host no FA | same + `GGML_PP_NO_FA=1` | `.*=CPU` | 95.47 | 5.61 | no gain |
+| ts85 host | Vulkan1,Vulkan0 / 85,15 | `.*=CPU` | 14.26 | 4.92 | V0 VRAM pressure |
+| swapped order | Vulkan0,Vulkan1 / 5,95 | `.*=CPU` | 101.50 | 4.97 | output layer on V1 |
+
+Profile (`GGML_SCHED_SPLIT_PROFILE=1`, `GGML_VK_PP_DEV_PROFILE=1`) on ts95 host:
+ubatch splits = 1649, total loop 18.4 s, copy = 18.0 s, submit = 0.2 s.
+Inside copy: event waits = 11.1 s, actual copy = 6.9 s. Attention/KV copies are
+small and staged at 1.5-5 GB/s; leaving FA on the KV owner (`GGML_PP_NO_FA=1`)
+changes nothing. The main wait is the per-split destination event before the
+single-buffered host weight copy overwrites its buffer. Next lever: two weight
+copy slots on the transfer queue so split i+1 copy overlaps split i compute.
+
+### Output verification and EV+XW race fix (Coder, 5005-token story prompt)
+
+Prompt: `prompts_perf/prompt_story5k.txt`. A story has character facts in the
+middle (Norman: red leather coat, Marlboros), then asks for a summary and what
+each character wears and smokes. Output was checked by text, not timings.
+
+| run | EV | XW | PP t/s | TG t/s | output |
+|---|---:|---:|---:|---:|---|
+| baseline | 0 | 0 | 89.2 | 7.82 | correct |
+| EV only | 1 | 0 | 94.6 | 7.84 | correct |
+| XW only | 0 | 1 | 94.4 | 7.86 | correct |
+| EV+XW old build | 1 | 1 | 107.3 | 8.55 | 250 `!` tokens, trash |
+| EV+XW fixed | 1 | 1 | 91.4-93.5 | 7.55-7.79 | correct, Norman facts right |
+
+Cause: `GGML_VK_XDEV_HOST_WEIGHT` writes with `ggml_vk_buffer_write` on the
+transfer queue. With `GGML_SCHED_EVENT_SYNC=1`, the scheduler only queues a GPU
+wait on the dst compute queue (`event_wait`), so the CPU-side transfer write can
+overwrite the pp-dev weight buffer while the previous split still computes on
+it. With EV off, the scheduler calls `ggml_backend_synchronize` before the copy,
+so the race does not happen. EV only and XW only are both correct.
+
+Fix: `ggml_vk_synchronize(ctx)` before the host weight write in
+`ggml_backend_vk_cpy_tensor_async`. EV+XW now produces correct text but is not
+faster than EV only or XW only. The earlier EV+XW 20k/50k PP/TG gains used
+trash output and are invalid.
+
+Template check: server with `--chat-template-file chat_template.jinja`,
+`--chat-template-kwargs {"preserve_thinking":true, "reasoning_effort":"medium"}`
+and `--reasoning on` works after the knob fix and gives correct reasoning. With
+`max_tokens=1200` all tokens went to thinking, so `content` was empty; use a
+larger token budget or `reasoning_effort: low`. The template itself did not
+cause the trash output.
+
+### 50k A/B: EV+XW and MTP on/off (Coder-MTP, prompt_50000.txt)
+
+Model: `Coder_MTP/...-00001-of-00002.gguf` (MTP head in the gguf), 49604 prompt
+tokens, `-c 85000 -b 2048 -ub 2048`, temp 0.8, seed 42, N=256, `--ignore-eos`
+(the repeated prompt ends in about 29 tokens without it). MTP flags:
+`--spec-type draft-mtp --spec-draft-device <pp-dev GPU> --spec-draft-n-max 3
+--spec-draft-adaptive --spec-draft-n-batch 1024 --spec-draft-type-k q5_1
+--spec-draft-type-v q5_1`. Host stage on for all runs.
+
+Current Vulkan order on this machine was AMD=Vulkan0, NVIDIA=Vulkan1 (swapped
+from earlier logs); the test bat auto-detects it. Weights stay on AMD,
+pp-dev/draft on NVIDIA.
+
+| run | EV | XW | MTP | PP t/s | TG t/s | draft acceptance |
+|---|---:|---:|---:|---:|---:|---|
+| base | 0 | 0 | off | 128.50 | 7.80 | - |
+| EV+XW | 1 | 1 | off | 133.95 | 7.71 | - |
+| MTP | 0 | 0 | on | 110.51 | 7.60 | 0.523 (135/258), mean len 2.12 |
+| EV+XW+MTP | 1 | 1 | on | 111.05 | 6.40 | 0.523 (135/258), mean len 2.12 |
+
+MTP on adds about 1624 graph nodes (8469 vs 6845) and 11 splits to the pp graph,
+so PP drops about 15 %. Acceptance per position is (0.642, 0.375, 0.108), so the
+third draft token rarely survives. With adaptive max 3, MTP did not help TG in
+this test. Suggest max 2 with adaptive if retested.
