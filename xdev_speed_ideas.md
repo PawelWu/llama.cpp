@@ -1,7 +1,10 @@
 # Cross-device speed ideas: what was already tried and try order
 
-Date: 2026-12-17. Tree: `select-encode-device`, uncommitted PoC flags
-`GGML_SCHED_EVENT_SYNC=1` + `GGML_VK_XDEV_HOST_WEIGHT=1`.
+Date: 2026-12-17.
+
+Note: the EV+XW PoC code (`GGML_SCHED_EVENT_SYNC` + `GGML_VK_XDEV_HOST_WEIGHT`)
+is removed from this branch. It gave no reliable gain and is kept, with the race
+fix and the 5k/50k output checks, on branch `pp-dev-event-sync-fix`.
 Model under test: `Qwen3.8-Flash-Next-Gyro-Coder-L-TQ3_0-noPLE.gguf` + PLE shard,
 `-dev Vulkan1 --pp-dev Vulkan0`, 4821-token prompt, n=256.
 
